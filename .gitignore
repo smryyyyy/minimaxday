@@ -8,6 +8,10 @@ token.txt
 # 模板见 config.json.example
 config.json
 
+# 多账户数据（注册表 + 每账户 token/config/state/日志，绝对不能进 git）
+accounts.json
+accounts/
+
 # 日志
 *.log
 

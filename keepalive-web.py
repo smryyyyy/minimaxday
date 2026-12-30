@@ -24,8 +24,13 @@ MiniMax 每日签到 Web 管理界面
 """
 
 import os
+import re
 import sys
+import json
 import time
+import shutil
+import random
+import uuid
 import secrets
 import argparse
 import threading
@@ -54,40 +59,50 @@ import signin
 
 # ===================== 路径配置 =====================
 # 默认:跟脚本同目录
-# 想要放别处用环境变量覆盖:
+# 多账户数据(accounts.json / accounts/<id>/)放在数据目录,默认=脚本同目录,
+# 可用 MINIMAX_DATA_DIR 整体改到别处;其它单文件仍可用各自环境变量覆盖:
+#   MINIMAX_DATA_DIR=/path/to/data-dir
 #   MINIMAX_PASS_FILE=/path/to/.web-pass
 #   MINIMAX_SECRET_FILE=/path/to/.web-secret
 #   MINIMAX_TOKEN_FILE=/path/to/token.txt
 #   MINIMAX_LOG_FILE=/path/to/signin.log
 #   MINIMAX_SIGNIN_STATE_FILE=/path/to/.signin-state.json
+#   MINIMAX_CONFIG_FILE=/path/to/config.json
+#
+# 兼容开关:只要设置了 MINIMAX_TOKEN_FILE / MINIMAX_CONFIG_FILE /
+# MINIMAX_SIGNIN_STATE_FILE 中任一个, 就保持旧的单账户模式(不启用多账户,
+# 沿用原来的路径解析), 避免破坏老部署。
 PASS_FILE = os.environ.get("MINIMAX_PASS_FILE") or os.path.join(SCRIPT_DIR, ".web-pass")
 SECRET_FILE = os.environ.get("MINIMAX_SECRET_FILE") or os.path.join(SCRIPT_DIR, ".web-secret")
-LOG_FILE = os.environ.get("MINIMAX_LOG_FILE") or os.path.join(SCRIPT_DIR, "signin.log")
+DATA_DIR = os.environ.get("MINIMAX_DATA_DIR") or SCRIPT_DIR
+LOG_FILE = os.environ.get("MINIMAX_LOG_FILE") or os.path.join(DATA_DIR, "signin.log")
+
+ACCOUNTS_FILE = os.path.join(DATA_DIR, "accounts.json")
+ACCOUNTS_DIR = os.path.join(DATA_DIR, "accounts")
+LEGACY_MODE = bool(
+    os.environ.get("MINIMAX_TOKEN_FILE")
+    or os.environ.get("MINIMAX_CONFIG_FILE")
+    or os.environ.get("MINIMAX_SIGNIN_STATE_FILE")
+)
 
 
 def _resolve_token_file():
-    """Token 文件路径:环境变量优先,否则用 signin 模块的约定。"""
-    env = os.environ.get("MINIMAX_TOKEN_FILE")
-    if env:
-        return env
-    try:
-        return signin.token_path()
-    except Exception:  # noqa: BLE001
-        return os.path.join(SCRIPT_DIR, "token.txt")
+    """旧单账户 Token 文件路径:环境变量优先,否则数据目录下 token.txt。"""
+    return os.environ.get("MINIMAX_TOKEN_FILE") or os.path.join(DATA_DIR, "token.txt")
+
+
+def _resolve_config_file():
+    """旧单账户配置文件路径:环境变量优先,否则数据目录下 config.json。"""
+    return os.environ.get("MINIMAX_CONFIG_FILE") or os.path.join(DATA_DIR, "config.json")
 
 
 def _resolve_state_file():
-    """签到状态文件路径:环境变量优先,否则用 signin 模块的约定。"""
-    env = os.environ.get("MINIMAX_SIGNIN_STATE_FILE")
-    if env:
-        return env
-    try:
-        return signin.state_path()
-    except Exception:  # noqa: BLE001
-        return os.path.join(SCRIPT_DIR, ".signin-state.json")
+    """旧单账户签到状态路径:环境变量优先,否则数据目录下 .signin-state.json。"""
+    return os.environ.get("MINIMAX_SIGNIN_STATE_FILE") or os.path.join(DATA_DIR, ".signin-state.json")
 
 
 TOKEN_FILE = _resolve_token_file()
+CONFIG_FILE = _resolve_config_file()
 STATE_FILE = _resolve_state_file()
 
 
@@ -102,7 +117,8 @@ parser.add_argument(
     action="store_true",
     help="给 session cookie 加 Secure 属性(走 nginx HTTPS 时打开;默认关闭,因为服务默认 HTTP 直连)",
 )
-args = parser.parse_args()
+# 直接运行脚本时严格解析命令行参数;被 import(单元测试/嵌入)时按默认值,不解析宿主 argv
+args = parser.parse_args() if __name__ == "__main__" else parser.parse_known_args([])[0]
 
 
 def _env_flag(name):
@@ -146,6 +162,337 @@ def _write_private_file(path, content):
     _ensure_private_mode(path)
 
 
+# ===================== 多账户存储 =====================
+# 注册表: <DATA_DIR>/accounts.json
+#   {"current": "<id>", "accounts": [{"id": "<id>", "name": "<显示名>", "created_at": 1798600000}]}
+# 每账户目录: <DATA_DIR>/accounts/<id>/
+#   token.txt(600) / config.json(600) / state.json(600) / signin.log
+# 账户 id 用 realUserID 字符串; 旧单账户数据首次启动时复制迁移(旧文件保留原位)。
+_accounts_lock = threading.Lock()
+_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+ACCOUNT_NAME_MAX = 30
+
+
+def _empty_registry():
+    return {"current": "", "accounts": []}
+
+
+def _safe_account_id(raw):
+    """账户 id 只允许字母/数字/下划线/连字符(最多 64 位), 防止路径穿越。"""
+    aid = str(raw or "").strip()
+    if not _ACCOUNT_ID_RE.match(aid):
+        return None
+    return aid
+
+
+def _validate_account_name(name):
+    """账户显示名: strip 后 1~30 个字符, 不合法返回 None。"""
+    value = str(name or "").strip()
+    if not (1 <= len(value) <= ACCOUNT_NAME_MAX):
+        return None
+    return value
+
+
+def _normalize_account_entry(raw):
+    if not isinstance(raw, dict):
+        return None
+    aid = _safe_account_id(raw.get("id"))
+    if not aid:
+        return None
+    name = str(raw.get("name") or aid).strip() or aid
+    try:
+        created_at = int(raw.get("created_at") or 0)
+    except (TypeError, ValueError):
+        created_at = 0
+    return {"id": aid, "name": name, "created_at": created_at}
+
+
+def _normalize_registry(raw):
+    reg = _empty_registry()
+    if isinstance(raw, dict):
+        seen = set()
+        for item in raw.get("accounts") or []:
+            entry = _normalize_account_entry(item)
+            if entry and entry["id"] not in seen:
+                seen.add(entry["id"])
+                reg["accounts"].append(entry)
+        cur = str(raw.get("current") or "").strip()
+        if cur in seen:
+            reg["current"] = cur
+        elif reg["accounts"]:
+            reg["current"] = reg["accounts"][0]["id"]
+    return reg
+
+
+def _load_registry():
+    """读 accounts.json(文件不存在/损坏返回空注册表, 不抛异常)。"""
+    if LEGACY_MODE:
+        return _empty_registry()
+    try:
+        with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return _empty_registry()
+    except (OSError, ValueError):
+        return _empty_registry()
+    return _normalize_registry(raw)
+
+
+def _save_registry(reg):
+    """原子写 accounts.json(权限 600)。"""
+    payload = json.dumps(_normalize_registry(reg), ensure_ascii=False, indent=2) + "\n"
+    tmp = ACCOUNTS_FILE + ".tmp"
+    parent = os.path.dirname(ACCOUNTS_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    _write_private_file(tmp, payload)
+    os.replace(tmp, ACCOUNTS_FILE)
+
+
+def _ensure_dir_private(path):
+    """目录权限 700(注意不能套 _ensure_private_mode, 600 对目录会丢 x 位)。"""
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _ensure_accounts_root():
+    """accounts/ 根目录存在且权限 700。"""
+    os.makedirs(ACCOUNTS_DIR, exist_ok=True)
+    _ensure_dir_private(ACCOUNTS_DIR)
+
+
+def _harden_existing_account_files():
+    """启动时纠正已存在账户目录/文件权限: 目录 700, token/config/state/log 600。"""
+    try:
+        entries = os.listdir(ACCOUNTS_DIR)
+    except OSError:
+        return
+    for name in entries:
+        d = os.path.join(ACCOUNTS_DIR, name)
+        if not os.path.isdir(d):
+            continue
+        _ensure_dir_private(d)
+        for fname in ("token.txt", "config.json", "state.json", "signin.log"):
+            fpath = os.path.join(d, fname)
+            if os.path.exists(fpath):
+                _ensure_private_mode(fpath)
+
+
+def _random_device_id():
+    """8 位随机数字串(设备 ID)。实测 status/claim 要求 device_id 非空且在发包时是纯数字。"""
+    return str(random.randint(10000000, 99999999))
+
+
+def _ensure_device_identity(cfg, path=None, logger=None):
+    """确保 config 的 uuid / device_id 非空; 缺哪个补哪个, 已有非空值不覆盖。
+
+    实测 minimax-cloud 的 status / claim(签到)接口要求 uuid 与 device_id 非空,
+    留空一律 HTTP 401; 而 user/info 与 renewal 不校验这两个字段, 所以空值只在
+    真正签到时才暴露成「续期成功、查询签到状态 401」。
+    path 非 None 且有改动时原子写回(600 权限)。返回 (cfg, changed)。
+    """
+    changed = False
+    if not str(cfg.get("uuid") or "").strip():
+        cfg["uuid"] = str(uuid.uuid4())
+        changed = True
+    if not str(cfg.get("device_id") or "").strip():
+        cfg["device_id"] = _random_device_id()
+        changed = True
+    if changed and path:
+        try:
+            signin.save_config(cfg, path=path)
+        except Exception as e:  # noqa: BLE001
+            if logger is not None:
+                logger.warning(f"保存随机 uuid/device_id 失败: {e}")
+    return cfg, changed
+
+
+def _account_dir(account_id):
+    return os.path.join(ACCOUNTS_DIR, account_id)
+
+
+def _legacy_paths():
+    """旧单账户模式的路径集合(环境变量覆盖时走这里)。"""
+    return {
+        "id": "default",
+        "dir": DATA_DIR,
+        "token": TOKEN_FILE,
+        "config": CONFIG_FILE,
+        "state": STATE_FILE,
+        "log": LOG_FILE,
+    }
+
+
+def _account_paths(account_id):
+    """多账户模式下某个账户的路径集合(调用方保证 account_id 已通过注册表校验)。"""
+    d = _account_dir(account_id)
+    return {
+        "id": account_id,
+        "dir": d,
+        "token": os.path.join(d, "token.txt"),
+        "config": os.path.join(d, "config.json"),
+        "state": os.path.join(d, "state.json"),
+        "log": os.path.join(d, "signin.log"),
+    }
+
+
+def _find_account(account_id, reg=None):
+    if reg is None:
+        reg = _load_registry()
+    for item in reg.get("accounts") or []:
+        if item.get("id") == account_id:
+            return item
+    return None
+
+
+def _resolve_paths(account_id=None):
+    """解析账户路径。account_id=None 表示当前账户; 账户不存在返回 None。
+
+    - 环境变量单账户模式(LEGACY_MODE): 只接受 None/""/"default", 返回旧路径
+    - 多账户模式: 必须能在 accounts.json 里查到, 查不到(含非法 id)返回 None
+    """
+    if LEGACY_MODE:
+        if account_id in (None, "", "default"):
+            return _legacy_paths()
+        return None
+    reg = _load_registry()
+    if account_id is None:
+        account_id = reg.get("current") or ""
+    if not account_id or not _find_account(account_id, reg):
+        return None
+    return _account_paths(account_id)
+
+
+def _copy_private_file(src, dst):
+    """复制文件并把目标权限设为 600。源不存在返回 False。"""
+    if not os.path.exists(src):
+        return False
+    try:
+        with open(src, "rb") as f:
+            data = f.read()
+    except OSError:
+        return False
+    parent = os.path.dirname(dst)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    _write_private_file(dst, data)
+    return True
+
+
+def _migrate_legacy_account():
+    """首次启动:把旧的单账户文件复制进 accounts/<id>/ 并写 accounts.json。
+
+    旧 token.txt / config.json / .signin-state.json / signin.log 保留原位不删。
+    账户 id 优先级: config.user_id → state.real_user_id → "default"。
+    """
+    if LEGACY_MODE:
+        return _empty_registry()
+    if os.path.exists(ACCOUNTS_FILE):
+        return _load_registry()
+    if not any(os.path.exists(p) for p in (TOKEN_FILE, CONFIG_FILE, STATE_FILE)):
+        return _empty_registry()
+
+    legacy_cfg = {}
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            raw_cfg = json.load(f)
+        if isinstance(raw_cfg, dict):
+            legacy_cfg = raw_cfg
+    except (OSError, ValueError):
+        legacy_cfg = {}
+    legacy_state = {}
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            raw_state = json.load(f)
+        if isinstance(raw_state, dict):
+            legacy_state = raw_state
+    except (OSError, ValueError):
+        legacy_state = {}
+
+    candidate = legacy_cfg.get("user_id") or legacy_state.get("real_user_id") or "default"
+    aid = _safe_account_id(candidate) or "default"
+    paths = _account_paths(aid)
+    _ensure_accounts_root()
+    os.makedirs(paths["dir"], exist_ok=True)
+    _ensure_dir_private(paths["dir"])
+
+    _copy_private_file(TOKEN_FILE, paths["token"])
+    cfg_copy = dict(signin.default_config())
+    if legacy_cfg:
+        cfg_copy.update(legacy_cfg)
+    if aid != "default" and not str(cfg_copy.get("user_id") or "").strip():
+        cfg_copy["user_id"] = aid
+    # 迁移来的 config 若 uuid/device_id 为空 → 补随机值(写 accounts/<id>/config.json,
+    # 不动原 legacy config.json; 为空会导致签到接口 401)
+    _ensure_device_identity(cfg_copy)
+    signin.save_config(cfg_copy, path=paths["config"])
+    _copy_private_file(STATE_FILE, paths["state"])
+    _copy_private_file(LOG_FILE, paths["log"])
+
+    reg = {
+        "current": aid,
+        "accounts": [{"id": aid, "name": aid, "created_at": int(time.time())}],
+    }
+    _save_registry(reg)
+    return reg
+
+
+def _init_accounts():
+    """模块加载时调用一次:首次启动自动迁移旧单账户数据(幂等),并纠正已存在账户的权限。"""
+    if LEGACY_MODE:
+        return _empty_registry()
+    with _accounts_lock:
+        reg = _migrate_legacy_account()
+    if os.path.isdir(ACCOUNTS_DIR):
+        _ensure_accounts_root()
+        _harden_existing_account_files()
+    return reg
+
+
+def _account_brief(entry, current_id):
+    """账户摘要(只读本地文件, 不发网络请求)。"""
+    aid = entry.get("id") or ""
+    if LEGACY_MODE:
+        paths = _legacy_paths()
+    else:
+        paths = _account_paths(aid)
+    cfg = signin.load_config(path=paths["config"]) or {}
+    try:
+        state = signin.load_state(path=paths["state"]) or {}
+    except Exception:  # noqa: BLE001
+        state = {}
+    today = _now_in_tz(cfg).strftime("%Y-%m-%d")
+    return {
+        "id": aid,
+        "name": entry.get("name") or aid,
+        "created_at": entry.get("created_at") or 0,
+        "current": aid == current_id,
+        "today_signed": state.get("last_signin_date") == today,
+        "auto_signin": bool(cfg.get("auto_signin", True)),
+        "last_result": state.get("last_result") or "",
+    }
+
+
+def _accounts_overview():
+    """给前端 /api/status、/api/accounts 的账户列表 + 当前账户。"""
+    if LEGACY_MODE:
+        brief = _account_brief(
+            {"id": "default", "name": "默认账户(环境变量模式)", "created_at": 0}, "default"
+        )
+        return {"current": "default", "accounts": [brief]}
+    with _accounts_lock:
+        reg = _load_registry()
+    current = reg.get("current") or ""
+    accounts = [_account_brief(item, current) for item in reg.get("accounts") or []]
+    return {"current": current, "accounts": accounts}
+
+
+# 模块加载即初始化: 首次启动(accounts.json 不存在)时把旧单账户数据迁移进 accounts/<id>/
+_init_accounts()
+
+
 # ===================== Flask app =====================
 app = Flask(__name__)
 
@@ -163,11 +510,11 @@ except FileNotFoundError:
     app.secret_key = secrets.token_bytes(32)
     _write_private_file(SECRET_FILE, app.secret_key)
 
-# config.json 里装着 uuid / device_id / user_id 三个账号标识, 权限同样要 600
-# (config.json 是用户自己 cp 出来的, 默认权限常常是 644, 这里纠正)
-CONFIG_FILE = signin.config_path()
-if os.path.exists(CONFIG_FILE):
-    _ensure_private_mode(CONFIG_FILE)
+# 旧单账户文件里装着账号标识 / 签到状态 / 日志, 权限同样要 600
+# (用户自己 cp 出来的默认权限常常是 644, 这里纠正; 多账户文件在 _init_accounts 里纠正)
+for _private_path in (CONFIG_FILE, TOKEN_FILE, STATE_FILE, LOG_FILE):
+    if os.path.exists(_private_path):
+        _ensure_private_mode(_private_path)
 
 
 # ===================== 密码管理 =====================
@@ -211,34 +558,85 @@ if password_exists():
 
 
 # ===================== 日志 =====================
-_web_logger = None
+# 多账户: 每个账户一个独立 logger(写 accounts/<id>/signin.log);
+# account_id=None → 主 logger(调度线程等全局消息, 写 LOG_FILE)。
+# 环境变量单账户模式(LEGACY_MODE)下所有调用都映射到主 logger, 行为与旧版一致。
+_web_loggers = {}
 _logger_lock = threading.Lock()
 
 
-def _ensure_logger():
-    """配置 logger(写文件 + stdout),同进程内只产生一个实例。"""
-    global _web_logger
+def _drop_logger(account_id):
+    """账户被删除时关掉并移除它的 logger(防止同 id 重建后还拿着旧文件描述符写)。"""
+    key = str(account_id)
     with _logger_lock:
-        if _web_logger is not None:
-            return _web_logger
-        logger = logging.getLogger("signin")
+        logger = _web_loggers.pop(key, None)
+    if logger is not None:
+        for h in list(logger.handlers):
+            logger.removeHandler(h)
+            try:
+                h.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _ensure_logger(account_id=None):
+    """配置 logger(写文件 + stdout),同进程内每个日志文件只产生一组 handler。"""
+    if LEGACY_MODE:
+        account_id = None
+    key = "__main__" if not account_id else str(account_id)
+    with _logger_lock:
+        cached = _web_loggers.get(key)
+        if cached is not None:
+            return cached
+        if account_id:
+            paths = _resolve_paths(account_id)
+            log_file = paths["log"] if paths else LOG_FILE
+            logger_name = f"signin-{account_id}"
+        else:
+            log_file = LOG_FILE
+            logger_name = "signin"
+        logger = logging.getLogger(logger_name)
         logger.setLevel(logging.INFO)
         logger.propagate = False
         formatter = logging.Formatter(
             fmt="[%(asctime)s] %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
-        try:
-            fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
-            fh.setFormatter(formatter)
-            logger.addHandler(fh)
-        except Exception as e:  # noqa: BLE001
-            print(f"[WARN] 无法写日志文件 {LOG_FILE}: {e}", file=sys.stderr)
-        ch = logging.StreamHandler(sys.stdout)
-        ch.setFormatter(formatter)
-        logger.addHandler(ch)
-        _web_logger = logger
-        return _web_logger
+        # 已绑定的文件 handler 不是当前目标文件(模块重载 / 路径变化) → 清掉重建,
+        # 避免重复加 handler 或把日志写进旧路径
+        same_file = any(
+            isinstance(h, logging.FileHandler)
+            and getattr(h, "baseFilename", None) == log_file
+            for h in logger.handlers
+        )
+        if logger.handlers and not same_file:
+            for h in list(logger.handlers):
+                logger.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        if not any(isinstance(h, logging.FileHandler) for h in logger.handlers):
+            try:
+                parent = os.path.dirname(log_file)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                if not os.path.exists(log_file):
+                    _write_private_file(log_file, "")
+                fh = logging.FileHandler(log_file, encoding="utf-8")
+                fh.setFormatter(formatter)
+                logger.addHandler(fh)
+            except Exception as e:  # noqa: BLE001
+                print(f"[WARN] 无法写日志文件 {log_file}: {e}", file=sys.stderr)
+        if not any(
+            isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+            for h in logger.handlers
+        ):
+            ch = logging.StreamHandler(sys.stdout)
+            ch.setFormatter(formatter)
+            logger.addHandler(ch)
+        _web_loggers[key] = logger
+        return logger
 
 
 # ===================== 登录失败限流 =====================
@@ -321,26 +719,30 @@ _KEEP = signin._KEEP
 # 一次签到"算成功"的结果:只有这两种才解除退避
 SUCCESS_RESULTS = ("claimed", "already")
 
-# 7 天签到面板缓存(避免 /api/status 每次都打 MiniMax 接口)
-_days_cache = []
-_days_cache_ts = 0.0
+# 7 天签到面板缓存(按账户分桶, 避免 /api/status 每次都打 MiniMax 接口)
+# 结构: {account_key: {"days": [...], "ts": float}}
+_days_cache = {}
 _days_cache_lock = threading.Lock()
 
 
 # ===================== 状态文件读写(统一入口) =====================
-def _read_state():
+def _read_state(account_id=None):
     """在锁内读状态文件(避免读到写了一半的文件)。
 
     委托 signin.read_state(),与写路径共用同一把锁(signin.state_lock)。
+    account_id=None → 当前账户(多账户)或旧全局路径(单账户模式)。
     """
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return {}
     try:
-        return signin.read_state() or {}
+        return signin.read_state(path=paths["state"]) or {}
     except Exception as e:  # noqa: BLE001
-        _ensure_logger().warning(f"读状态文件失败: {e}")
+        _ensure_logger(account_id).warning(f"读状态文件失败: {e}")
         return {}
 
 
-def _update_state(*, remove=(), **fields):
+def _update_state(*, remove=(), account_id=None, **fields):
     """统一的写状态入口:在锁内做「读-改-写」。
 
     委托 signin.update_state(),与 signin 模块内部的写入共用同一把锁,
@@ -349,14 +751,21 @@ def _update_state(*, remove=(), **fields):
     - 重新读盘上最新 state,只合并本次要写的字段(remove 里列的字段删掉)
     - 绝不用调用方手里的旧快照整份覆盖,否则会把别人刚写的字段冲掉
     - 字段值传 _KEEP 表示"保留盘上现有值"
+    - account_id=None → 当前账户(多账户)或旧全局路径(单账户模式)
 
     返回合并后的 state。
     """
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return {}
     try:
-        return signin.update_state(remove=remove, **fields)
+        return signin.update_state(remove=remove, path=paths["state"], **fields)
     except Exception as e:  # noqa: BLE001
-        _ensure_logger().warning(f"写状态文件失败: {e}")
-        return signin.read_state() or {}
+        _ensure_logger(account_id).warning(f"写状态文件失败: {e}")
+        try:
+            return signin.read_state(path=paths["state"]) or {}
+        except Exception:  # noqa: BLE001
+            return {}
 
 
 # ===================== 时区 =====================
@@ -411,17 +820,18 @@ def stop_signin_thread():
     _signin_stop_event.set()
 
 
-def get_scheduler_status():
-    """读线程真实状态。"""
+def get_scheduler_status(account_id=None):
+    """读线程真实状态(路径字段按指定账户给出, 无账户时为空)。"""
     thread_alive = bool(_signin_thread and _signin_thread.is_alive())
+    paths = _resolve_paths(account_id)
     return {
         "running": thread_alive and not _signin_stop_event.is_set(),
         "pid": os.getpid(),
         "thread_alive": thread_alive,
         "poll_seconds": POLL_SECONDS,
-        "log_file": LOG_FILE,
-        "token_file": TOKEN_FILE,
-        "state_file": STATE_FILE,
+        "log_file": paths["log"] if paths else "",
+        "token_file": paths["token"] if paths else "",
+        "state_file": paths["state"] if paths else "",
     }
 
 
@@ -453,11 +863,35 @@ def _signin_loop():
 
 
 def _scheduler_poll():
-    """一轮调度判断:到点就签到。"""
-    logger = _ensure_logger()
-    cfg = signin.load_config() or {}
-    state = _read_state()
-    _sync_state_flags(state, cfg)  # 修正"今天是否已签"标记
+    """一轮调度判断:遍历所有账户, 到点的账户各自签到。
+
+    - 多账户模式: 每个账户独立算 next_run_at(各自 config / state), 互不影响;
+      某个账户异常只影响它自己, 不会中断其它账户的调度。
+    - 环境变量单账户模式(LEGACY_MODE): 只跑旧全局路径那一份(行为与旧版一致)。
+    """
+    if LEGACY_MODE:
+        account_ids = [None]
+    else:
+        with _accounts_lock:
+            reg = _load_registry()
+        account_ids = [item["id"] for item in reg.get("accounts") or []]
+    for account_id in account_ids:
+        try:
+            _scheduler_poll_account(account_id)
+        except Exception as e:  # noqa: BLE001
+            _ensure_logger(account_id).exception(f"调度账户 {account_id or '默认'} 异常: {e}")
+
+
+def _scheduler_poll_account(account_id=None):
+    """单个账户的一轮调度判断:到点就签到。"""
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return
+    aid = paths["id"]
+    logger = _ensure_logger(aid)
+    cfg = signin.load_config(path=paths["config"]) or {}
+    state = _read_state(aid)
+    _sync_state_flags(state, cfg, account_id=aid)  # 修正"今天是否已签"标记
     now = _now_in_tz(cfg)
     try:
         next_run = signin.next_run_at(cfg, state, now)
@@ -466,7 +900,7 @@ def _scheduler_poll():
         return
     # next_run_at 已把当天摇中的执行时刻就地写进 state, 这里落盘,
     # 否则每 30 秒都会重摇一次, 时刻也就永远定不下来
-    _persist_target_state(state)
+    _persist_target_state(state, account_id=aid)
     if next_run is None:
         return
     if not _is_due(next_run, now):
@@ -480,7 +914,7 @@ def _scheduler_poll():
         _log_backoff(logger, state)
         return
     logger.info(f"到达执行时间 {next_run},开始签到")
-    run_signin_once(reason="auto")
+    run_signin_once(reason="auto", account_id=aid)
 
 
 def _in_backoff(state):
@@ -516,13 +950,44 @@ def _log_backoff(logger, state):
         logger.debug("退避中,稍后自动重试")
 
 
-def run_signin_once(reason="auto"):
-    """跑一次签到,同步更新状态文件,返回 signin.run_checkin 的结果。"""
-    logger = _ensure_logger()
+def run_signin_once(reason="auto", account_id=None):
+    """跑一次签到,同步更新状态文件,返回 signin.run_checkin 的结果。
+
+    account_id=None → 当前账户(多账户)或旧全局路径(单账户模式);
+    所有磁盘读写都走该账户自己的 token/config/state 与日志。
+    """
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        logger = _ensure_logger(account_id)
+        message = "尚未添加账户"
+        logger.warning(f"签到跳过: {message}")
+        return {
+            "ok": False,
+            "result": "error",
+            "message": message,
+            "points": 0,
+            "day_no": 0,
+            "streak": 0,
+        }
+    aid = paths["id"]
+    logger = _ensure_logger(aid)
     logger.info(f"执行签到(触发方式: {reason})")
+    # 兜底: 该账户 config 的 uuid/device_id 为空时自动补随机值并写回
+    # (老版本新增的账户可能留空 → status/claim 返回 401)
+    try:
+        run_cfg = signin.load_config(path=paths["config"]) or {}
+        if _ensure_device_identity(run_cfg, path=paths["config"], logger=logger)[1]:
+            logger.info("检测到 uuid/device_id 为空,已自动生成随机值并写回配置")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"补齐 uuid/device_id 失败: {e}")
     with _signin_run_lock:
         try:
-            result = signin.run_checkin(logger=logger)
+            result = signin.run_checkin(
+                logger=logger,
+                token_file=paths["token"],
+                config_file=paths["config"],
+                state_file=paths["state"],
+            )
         except Exception as e:  # noqa: BLE001
             logger.exception(f"签到异常: {e}")
             result = {
@@ -538,8 +1003,8 @@ def run_signin_once(reason="auto"):
     result.setdefault("result", "error")
     result.setdefault("message", "")
     result.setdefault("ok", False)
-    _apply_checkin_result(result)
-    refresh_days_cache(force=True)
+    _apply_checkin_result(result, account_id=aid)
+    refresh_days_cache(force=True, account_id=aid)
     return result
 
 
@@ -551,13 +1016,17 @@ def _as_int(value, default=0):
         return default
 
 
-def _apply_checkin_result(result):
+def _apply_checkin_result(result, account_id=None):
     """把签到结果写进状态文件。
 
     只写"本次签到结果负责"的字段(而不是整份覆盖),避免把调度线程刚写的
-    退避标记 / 摇中的执行时刻冲掉。
+    退避标记 / 摇中的执行时刻冲掉。account_id=None → 当前账户/旧全局路径。
     """
-    cfg = signin.load_config() or {}
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return {}
+    aid = paths["id"]
+    cfg = signin.load_config(path=paths["config"]) or {}
     res = result.get("result") or "error"
     signed = res in SUCCESS_RESULTS
     now = _now_in_tz(cfg)
@@ -607,23 +1076,28 @@ def _apply_checkin_result(result):
     if result.get("token_renewed"):
         fields["token_renewed"] = True
     fields["updated_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
-    return _update_state(remove=remove, **fields)
+    return _update_state(remove=remove, account_id=aid, **fields)
 
 
-def _sync_state_flags(state=None, cfg=None):
+def _sync_state_flags(state=None, cfg=None, account_id=None):
     """按日期修正"今天是否已签"标记,避免跨天读到昨天的 True。
 
     在锁内重新读盘 + 只写自己负责的三个字段,不整份覆盖别人的写入。
+    account_id=None → 当前账户(多账户)或旧全局路径(单账户模式)。
     返回(修正后的)最新状态。
     """
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return state if isinstance(state, dict) else {}
+    aid = paths["id"]
     if cfg is None:
-        cfg = signin.load_config() or {}
+        cfg = signin.load_config(path=paths["config"]) or {}
     today_str = _today_str(cfg)
     with _state_lock:
         try:
-            disk = signin.load_state() or {}
+            disk = signin.load_state(path=paths["state"]) or {}
         except Exception as e:  # noqa: BLE001
-            _ensure_logger().warning(f"读状态文件失败: {e}")
+            _ensure_logger(aid).warning(f"读状态文件失败: {e}")
             disk = {}
         last_signin_date = disk.get("last_signin_date")
         signed_today = last_signin_date == today_str
@@ -638,29 +1112,34 @@ def _sync_state_flags(state=None, cfg=None):
             disk["signin_date"] = last_signin_date
             disk["signed_date"] = last_signin_date
             try:
-                signin.save_state(disk)
+                signin.save_state(disk, path=paths["state"])
             except Exception as e:  # noqa: BLE001
-                _ensure_logger().warning(f"写状态文件失败: {e}")
+                _ensure_logger(aid).warning(f"写状态文件失败: {e}")
     if state is not None:
         state.clear()
         state.update(disk)
     return disk
 
 
-def _persist_target_state(state):
+def _persist_target_state(state, account_id=None):
     """把当天摇中的执行时刻落盘(只写 target_date / target_at 两个字段)。
 
     signin.next_run_at 会就地往 state 里写 target_date / target_at;
     盘上已经有当天的时刻时保持不动 —— 每天只摇一次,
     不会因为多线程交错把当天摇好的随机时刻换掉。
+    account_id=None → 当前账户(多账户)或旧全局路径(单账户模式)。
     """
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return False
+    aid = paths["id"]
     target_date = (state or {}).get("target_date")
     target_at = (state or {}).get("target_at")
     if not target_date or not target_at:
         return False
     with _state_lock:
         try:
-            disk = signin.load_state() or {}
+            disk = signin.load_state(path=paths["state"]) or {}
         except Exception:  # noqa: BLE001
             disk = {}
         disk_date = disk.get("target_date")
@@ -671,26 +1150,30 @@ def _persist_target_state(state):
         disk["target_date"] = target_date
         disk["target_at"] = target_at
         try:
-            signin.save_state(disk)
+            signin.save_state(disk, path=paths["state"])
             return True
         except Exception as e:  # noqa: BLE001
-            _ensure_logger().warning(f"写状态文件失败: {e}")
+            _ensure_logger(aid).warning(f"写状态文件失败: {e}")
             return False
 
 
-def _clear_target_state():
+def _clear_target_state(account_id=None):
     """清掉 state 里已摇好的执行时刻(改区间 / 签到成功后用)。"""
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return False
+    aid = paths["id"]
     with _state_lock:
         try:
-            state = signin.load_state() or {}
+            state = signin.load_state(path=paths["state"]) or {}
             if "target_date" not in state and "target_at" not in state:
                 return False
             state.pop("target_date", None)
             state.pop("target_at", None)
-            signin.save_state(state)
+            signin.save_state(state, path=paths["state"])
             return True
         except Exception as e:  # noqa: BLE001
-            _ensure_logger().warning(f"清执行时刻失败: {e}")
+            _ensure_logger(aid).warning(f"清执行时刻失败: {e}")
             return False
 
 
@@ -742,40 +1225,48 @@ def _normalize_days(days, today):
     return out
 
 
-def refresh_days_cache(force=False):
-    """刷新 7 天面板数据(带 TTL,避免每次 /api/status 都打接口)。"""
-    global _days_cache, _days_cache_ts
-    logger = _ensure_logger()
+def refresh_days_cache(force=False, account_id=None):
+    """刷新 7 天面板数据(带 TTL, 按账户分桶, 避免每次 /api/status 都打接口)。"""
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return []
+    key = paths["id"]
     with _days_cache_lock:
+        bucket = _days_cache.get(key) or {}
         now_ts = time.time()
-        if not force and _days_cache and (now_ts - _days_cache_ts) < DAYS_CACHE_TTL:
-            return _days_cache
+        if not force and bucket.get("days") and (now_ts - bucket.get("ts", 0)) < DAYS_CACHE_TTL:
+            return list(bucket["days"])
+    logger = _ensure_logger(key)
     try:
-        token = signin.load_token()
+        token = signin.load_token(path=paths["token"])
     except Exception:  # noqa: BLE001
-        return _days_cache
+        return []
     try:
-        cfg = signin.load_config() or {}
+        cfg = signin.load_config(path=paths["config"]) or {}
         st = signin.fetch_signin_status(token, cfg=cfg)
     except Exception as e:  # noqa: BLE001
         logger.warning(f"获取签到状态失败: {e}")
-        return _days_cache
+        return []
     if isinstance(st, dict) and st.get("ok"):
+        days = _normalize_days(st.get("days"), st.get("today"))
         with _days_cache_lock:
-            _days_cache = _normalize_days(st.get("days"), st.get("today"))
-            _days_cache_ts = time.time()
-        return _days_cache
-    return _days_cache
+            _days_cache[key] = {"days": days, "ts": time.time()}
+        return list(days)
+    return []
 
 
-def get_days_cache():
+def get_days_cache(account_id=None):
     """给 /api/status 用的 7 天数据(过期且有 token 时同步刷新一次)。"""
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return []
+    key = paths["id"]
     with _days_cache_lock:
-        fresh = bool(_days_cache) and (time.time() - _days_cache_ts) < DAYS_CACHE_TTL
+        bucket = _days_cache.get(key) or {}
+        fresh = bool(bucket.get("days")) and (time.time() - bucket.get("ts", 0)) < DAYS_CACHE_TTL
     if fresh:
-        with _days_cache_lock:
-            return list(_days_cache)
-    return refresh_days_cache(force=False)
+        return list(bucket.get("days") or [])
+    return refresh_days_cache(force=False, account_id=key)
 
 
 # ===================== Auth 装饰器 =====================
@@ -791,10 +1282,17 @@ def login_required(f):
 
 
 # ===================== Token / 日志 辅助 =====================
-def read_token_info():
-    """Token 状态:exists / empty / length / exp / exp_human / remaining_days / real_user_id。"""
+def read_token_info(account_id=None):
+    """Token 状态:exists / empty / length / exp / exp_human / remaining_days / real_user_id。
+
+    account_id=None → 当前账户(多账户)或旧全局路径(单账户模式)。
+    """
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return {"exists": False}
+    aid = paths["id"]
     try:
-        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+        with open(paths["token"], "r", encoding="utf-8") as f:
             raw = f.read().strip()
     except FileNotFoundError:
         return {"exists": False}
@@ -811,7 +1309,7 @@ def read_token_info():
     if exp:
         info["exp"] = int(exp)
         # 过期时间按 config 里的时区显示(服务器不在 +08:00 时也不会偏)
-        cfg = signin.load_config() or {}
+        cfg = signin.load_config(path=paths["config"]) or {}
         tz = _tzinfo(cfg)
         if tz is not None:
             dt = datetime.fromtimestamp(int(exp), tz=tz)
@@ -825,7 +1323,7 @@ def read_token_info():
     # 当前账号(上次 Token 校验时识别到的 realUserID)。
     # 只读状态文件里的缓存值 —— /api/status 不发任何网络请求。
     try:
-        real_user_id = _read_state().get("real_user_id")
+        real_user_id = _read_state(aid).get("real_user_id")
     except Exception:  # noqa: BLE001
         real_user_id = None
     if real_user_id:
@@ -833,9 +1331,12 @@ def read_token_info():
     return info
 
 
-def read_logs(n=50):
+def read_logs(n=50, account_id=None):
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return ["(日志文件不存在)"]
     try:
-        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+        with open(paths["log"], "r", encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
             return [l.rstrip() for l in lines[-n:]]
     except FileNotFoundError:
@@ -845,15 +1346,26 @@ def read_logs(n=50):
 
 
 def ensure_token_file():
-    """启动时确保 token 文件存在(空文件也行,Web 界面会引导填)。"""
-    if os.path.exists(TOKEN_FILE):
-        _ensure_private_mode(TOKEN_FILE)  # 已存在的也强制 600
+    """启动时确保当前账户的 token 文件存在(空文件也行, Web 界面会引导填)。"""
+    if LEGACY_MODE:
+        paths = _legacy_paths()
+    else:
+        with _accounts_lock:
+            reg = _load_registry()
+        if not reg.get("accounts"):
+            return "no_account"
+        paths = _resolve_paths(reg.get("current") or "")
+        if paths is None:
+            return "failed"
+    token_file = paths["token"]
+    if os.path.exists(token_file):
+        _ensure_private_mode(token_file)  # 已存在的也强制 600
         return "exists"
     try:
-        parent = os.path.dirname(TOKEN_FILE)
+        parent = os.path.dirname(token_file)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        _write_private_file(TOKEN_FILE, "")  # 直接按 600 建,不留 644 窗口
+        _write_private_file(token_file, "")  # 直接按 600 建,不留 644 窗口
         return "created"
     except OSError:
         return "failed"
@@ -895,11 +1407,36 @@ def _error_is_today(state, now):
     return dt.strftime("%Y-%m-%d") == now.strftime("%Y-%m-%d")
 
 
-def build_signin_status():
-    """把配置 + 状态文件 + 下次执行时间聚合成前端要的一坨。"""
-    cfg = signin.load_config() or {}
-    state = _read_state()
-    _sync_state_flags(state, cfg)
+def build_signin_status(account_id=None):
+    """把配置 + 状态文件 + 下次执行时间聚合成前端要的一坨。
+
+    account_id=None → 当前账户(多账户)或旧全局路径(单账户模式);
+    没有任何账户时返回 no_account 状态(前端提示去新增账户)。
+    """
+    paths = _resolve_paths(account_id)
+    if paths is None:
+        return {
+            "status": "no_account",
+            "status_text": "尚未添加账户,请在「账户管理」里新增账户",
+            "today_signed": False,
+            "day_no": 0,
+            "streak": 0,
+            "today_points": 0,
+            "last_signin_time": None,
+            "last_result": "",
+            "last_message": "",
+            "next_run_at": None,
+            "auto_signin": True,
+            "sign_window_start": "",
+            "sign_window_end": "",
+            "host": "",
+            "timezone": "",
+            "days": [],
+        }
+    aid = paths["id"]
+    cfg = signin.load_config(path=paths["config"]) or {}
+    state = _read_state(aid)
+    _sync_state_flags(state, cfg, account_id=aid)
     now = _now_in_tz(cfg)
     today_str = now.strftime("%Y-%m-%d")
 
@@ -916,7 +1453,7 @@ def build_signin_status():
     try:
         next_run = signin.next_run_at(cfg, state, now)
         # 界面上的"下次执行时间"要和磁盘一致, 否则每次刷新都会重摇
-        _persist_target_state(state)
+        _persist_target_state(state, account_id=aid)
     except Exception:  # noqa: BLE001
         next_run = None
 
@@ -964,7 +1501,7 @@ def build_signin_status():
         "sign_window_end": cfg.get("sign_window_end", ""),
         "host": cfg.get("host", ""),
         "timezone": cfg.get("timezone", ""),
-        "days": get_days_cache(),
+        "days": get_days_cache(aid),
     }
 
 
@@ -975,6 +1512,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <title>MiniMax 签到 · 登录</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231B365D'/%3E%3Cpath d='M18 33l10 10 18-22' fill='none' stroke='%23faf9f5' stroke-width='7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
 :root {
   --canvas:#f5f4ed; --ivory:#faf9f5; --sand:#e8e6dc;
@@ -991,6 +1529,7 @@ body{font-family:var(--sans);background:var(--canvas);color:var(--near-black);ma
 .eyebrow{font-size:10.5px;letter-spacing:.8px;text-transform:uppercase;color:var(--olive);margin:0 0 8px;font-weight:600}
 h1{font-family:var(--serif);font-weight:500;font-size:30px;margin:0 0 10px;color:var(--near-black);letter-spacing:-.01em;line-height:1.1}
 h1 .cn{color:var(--ink);margin-left:2px}
+.logo-mark{display:inline-block;vertical-align:-5px;margin-right:9px;border-radius:5px}
 .sub{font-size:13px;color:var(--olive);margin:0 0 28px;line-height:1.55}
 input[type=password]{width:100%;padding:11px 14px;border:1px solid var(--border-warm);border-radius:6px;background:var(--canvas);color:var(--near-black);font-family:var(--mono);font-size:13px;transition:border-color .15s,box-shadow .15s}
 input[type=password]:focus{outline:0;border-color:var(--ink);box-shadow:0 0 0 3px var(--tint-light)}
@@ -1002,7 +1541,7 @@ button:hover{background:var(--ink-light);border-color:var(--ink-light)}
 <body>
 <div class="box">
   <p class="eyebrow">服务控制台</p>
-  <h1>MiniMax<span class="cn">·</span>签到</h1>
+  <h1><svg class="logo-mark" width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1B365D"/><path d="M18 33l10 10 18-22" fill="none" stroke="#faf9f5" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg>MiniMax<span class="cn">·</span>签到</h1>
   <p class="sub">每日自动签到 · 管理控制台</p>
   <form method="POST">
     <input type="password" name="password" placeholder="管理密码" autofocus required>
@@ -1019,6 +1558,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <title>MiniMax 签到</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231B365D'/%3E%3Cpath d='M18 33l10 10 18-22' fill='none' stroke='%23faf9f5' stroke-width='7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
 :root {
   --canvas:#f5f4ed; --ivory:#faf9f5; --sand:#e8e6dc;
@@ -1038,6 +1578,12 @@ header{display:flex;align-items:flex-start;justify-content:space-between;margin-
 .title-block .eyebrow{font-size:10.5px;letter-spacing:.8px;text-transform:uppercase;color:var(--olive);margin:0 0 6px;font-weight:600}
 h1{font-family:var(--serif);font-weight:500;font-size:32px;margin:0;letter-spacing:-.01em;line-height:1.1}
 h1 .cn{color:var(--ink);margin-left:2px}
+.logo-mark{display:inline-block;vertical-align:-5px;margin-right:9px;border-radius:5px}
+.acct-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.acct-row select{flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--border-warm);border-radius:6px;background:var(--canvas);color:var(--near-black);font-family:var(--sans);font-size:13px;line-height:1.5}
+.acct-row select:focus{outline:0;border-color:var(--ink);box-shadow:0 0 0 2px var(--tint-light)}
+.acct-row select:disabled{opacity:.6;cursor:not-allowed}
+#new-acct-name{margin-bottom:10px}
 .logout{font-size:12px;color:var(--olive);text-decoration:none;border-bottom:1px solid transparent;padding-bottom:1px;transition:all .15s}
 .logout:hover{color:var(--ink);border-bottom-color:var(--ink)}
 .card{background:var(--ivory);border:1px solid var(--border);border-radius:12px;padding:24px 28px;margin-bottom:20px}
@@ -1116,10 +1662,28 @@ input[type=time]:focus{outline:0;border-color:var(--ink);box-shadow:0 0 0 2px va
   <header>
     <div class="title-block">
       <p class="eyebrow">服务控制台</p>
-      <h1>MiniMax<span class="cn">·</span>签到</h1>
+      <h1><svg class="logo-mark" width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1B365D"/><path d="M18 33l10 10 18-22" fill="none" stroke="#faf9f5" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg>MiniMax<span class="cn">·</span>签到</h1>
     </div>
     <a href="/logout" class="logout">退出</a>
   </header>
+
+  <div class="card" id="account-card">
+    <h2>账户管理 <span class="muted" id="acct-current"></span></h2>
+    <p class="hint">支持多个账号:每个账户独立保存 Token、签到状态、执行时间区间与日志</p>
+    <div class="acct-row">
+      <select id="acct-select" onchange="switchAccount(this.value)"></select>
+      <button class="btn" onclick="renameAccount()">改名</button>
+      <button class="btn btn-danger" onclick="deleteAccount()">删除当前账户</button>
+    </div>
+    <p class="subhead">新增账户</p>
+    <p class="hint" style="margin:0 0 12px">粘贴该账号的 JWT,保存前先向服务端校验(只读,不消耗签到机会);名称可选</p>
+    <input type="text" id="new-acct-name" placeholder="账户名称(可选,1~30 字符)" maxlength="30">
+    <textarea id="new-acct-token" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."></textarea>
+    <div class="actions">
+      <button class="btn btn-primary" id="btn-add-acct" onclick="addAccount()">新增账户</button>
+      <span class="msg" id="acct-msg"></span>
+    </div>
+  </div>
 
   <div class="card">
     <h2>服务状态</h2>
@@ -1183,15 +1747,118 @@ input[type=time]:focus{outline:0;border-color:var(--ink);box-shadow:0 0 0 2px va
 <script>
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 
+let currentAccount='';
+let accountsCache=[];
+let accountsSig='';
+
+function acctQuery(prefix){
+  if(!currentAccount) return '';
+  return prefix+encodeURIComponent(currentAccount);
+}
+
 async function refresh(){
   try{
-    const r=await fetch('/api/status');
+    const r=await fetch('/api/status'+acctQuery('?account='));
     if(r.status===401){location.href='/login';return}
+    if(r.status===404 && currentAccount){currentAccount='';return refresh()}
     const d=await r.json();
+    if(d.current && !currentAccount) currentAccount=d.current;
+    renderAccounts(d.accounts||[], d.current||'');
     renderStatus(d);
     renderSignin(d.signin||{});
     renderLogs();
   }catch(e){console.error(e)}
+}
+
+function renderAccounts(accounts, current){
+  accountsCache=accounts||[];
+  const sel=document.getElementById('acct-select');
+  if(sel){
+    // 账户列表/当前账户没变化时不重建 <option>, 避免 5 秒刷新把用户展开中的下拉重置
+    const sig=JSON.stringify([current,accountsCache.map(a=>[a.id,a.name,a.today_signed])]);
+    if(sig!==accountsSig){
+      accountsSig=sig;
+      const opts=[];
+      if(!accountsCache.length){
+        opts.push('<option value="">(暂无账户,请在下方新增)</option>');
+      }else{
+        for(const a of accountsCache){
+          const label=a.name&&a.name!==a.id?(a.name+' ('+a.id+')'):a.id;
+          opts.push(`<option value="${esc(a.id)}"${a.id===current?' selected':''}>${esc(label)}${a.today_signed?' · 今日已签':''}</option>`);
+        }
+      }
+      sel.innerHTML=opts.join('');
+      sel.disabled=!accountsCache.length;
+    }
+    if(current && accountsCache.some(a=>a.id===current) && sel.value!==current) sel.value=current;
+  }
+  const cur=accountsCache.find(a=>a.id===current);
+  const el=document.getElementById('acct-current');
+  if(el) el.textContent=cur?('当前:'+cur.name+' ('+cur.id+')'):'当前:无账户';
+}
+
+async function switchAccount(id){
+  if(!id||id===currentAccount) return;
+  try{
+    const r=await fetch('/api/accounts/switch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id})});
+    const d=await r.json();
+    if(!d.ok){showMsg('acct-msg',d.message||'切换失败',true);return}
+    currentAccount=d.current||id;
+    document.getElementById('logs').textContent='加载中...';
+    document.getElementById('new-token').value='';
+    showMsg('token-msg','');
+    showMsg('acct-msg',d.message||'',false);
+    refresh();
+  }catch(e){showMsg('acct-msg','请求失败: '+e.message,true)}
+}
+
+async function addAccount(){
+  const tk=document.getElementById('new-acct-token').value.trim();
+  const nm=document.getElementById('new-acct-name').value.trim();
+  if(!tk){alert('Token 不能为空');return}
+  const btn=document.getElementById('btn-add-acct');
+  if(btn) btn.disabled=true;
+  showMsg('acct-msg','正在校验 Token…',false);
+  try{
+    const r=await fetch('/api/accounts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:tk,name:nm})});
+    const d=await r.json();
+    showMsg('acct-msg',d.message||(d.ok?'已新增账户':'新增失败'),!d.ok);
+    if(d.ok){
+      document.getElementById('new-acct-token').value='';
+      document.getElementById('new-acct-name').value='';
+      currentAccount=d.current||'';
+      refresh();
+    }
+  }catch(e){showMsg('acct-msg','请求失败: '+e.message,true)}
+  if(btn) btn.disabled=false;
+}
+
+async function renameAccount(){
+  if(!currentAccount){alert('请先新增账户');return}
+  const cur=accountsCache.find(a=>a.id===currentAccount);
+  const name=prompt('输入新的账户名称(1~30 字符)',cur?cur.name:currentAccount);
+  if(name===null) return;
+  const nm=name.trim();
+  if(!nm||nm.length>30){alert('账户名称需为 1~30 个字符');return}
+  try{
+    const r=await fetch('/api/accounts/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:currentAccount,name:nm})});
+    const d=await r.json();
+    showMsg('acct-msg',d.message||'',!d.ok);
+    refresh();
+  }catch(e){showMsg('acct-msg','请求失败: '+e.message,true)}
+}
+
+async function deleteAccount(){
+  if(!currentAccount){alert('没有可删除的账户');return}
+  const cur=accountsCache.find(a=>a.id===currentAccount);
+  const label=cur?cur.name:currentAccount;
+  if(!confirm('确认删除账户「'+label+'」?该账户的 Token、签到状态与日志都会被删除,且不可恢复')) return;
+  try{
+    const r=await fetch('/api/accounts/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:currentAccount})});
+    const d=await r.json();
+    showMsg('acct-msg',d.message||'',!d.ok);
+    if(d.ok){currentAccount=d.current||'';refresh()}
+  }catch(e){showMsg('acct-msg','请求失败: '+e.message,true)}
 }
 
 function row(label,value){return `<div class="status-row"><span class="label">${label}</span><span class="value">${value}</span></div>`}
@@ -1205,6 +1872,8 @@ function renderStatus(d){
     html.push(row('调度线程','<span class="status-line"><span class="dot off"></span>未运行</span>'));
   }
   html.push(row('进程 PID',`<code>${esc(d.pid||'')}</code>`));
+  const curAcct=(d.accounts||[]).find(a=>a.id===d.current);
+  if(curAcct) html.push(row('当前账户',`<code>${esc(curAcct.name)} (${esc(curAcct.id)})</code>`));
   html.push(row('自动签到',c.auto_signin?'<span class="status-line"><span class="dot on"></span>已开启</span>':'<span class="status-line"><span class="dot off"></span>已关闭</span>'));
   html.push(row('签到区间',`<code>${esc(c.sign_window_start||'')} → ${esc(c.sign_window_end||'')}</code>`));
   html.push(row('下次执行',`<code>${esc(s.next_run_at||'—')}</code>`));
@@ -1244,6 +1913,7 @@ function badge(s){
   if(s.status==='todo') return `<span class="status-line"><span class="dot warn"></span>${esc(s.status_text||'今天可领取')}</span>`;
   if(s.status==='pending') return `<span class="status-line"><span class="dot orange"></span>${esc(s.status_text||'未到执行时间')}</span>`;
   if(s.status==='no_token') return `<span class="status-line"><span class="dot warn"></span>${esc(s.status_text||'未配置 Token')}</span>`;
+  if(s.status==='no_account') return `<span class="status-line"><span class="dot orange"></span>${esc(s.status_text||'尚未添加账户')}</span>`;
   return `<span class="status-line"><span class="dot off"></span>${esc(s.status_text||'签到失败')}</span>`;
 }
 
@@ -1295,7 +1965,7 @@ function showMsg(id,text,isErr){
 
 async function renderLogs(){
   try{
-    const r=await fetch('/api/logs?lines=30');
+    const r=await fetch('/api/logs?lines=30'+acctQuery('&account='));
     if(r.status===401){location.href='/login';return}
     const d=await r.json();
     const box=document.getElementById('logs');
@@ -1317,7 +1987,7 @@ async function runSignin(){
   if(btn) btn.disabled=true;
   showMsg('auto-msg','签到中…',false);
   try{
-    const r=await fetch('/api/signin/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});
+    const r=await fetch('/api/signin/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({account:currentAccount})});
     const d=await r.json();
     showMsg('auto-msg',d.message||(d.ok?'签到成功':'签到失败'),!d.ok);
   }catch(e){showMsg('auto-msg','请求失败: '+e.message,true)}
@@ -1328,7 +1998,7 @@ async function runSignin(){
 async function toggleAuto(el){
   const val=el.checked;
   try{
-    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto_signin:val})});
+    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto_signin:val,account:currentAccount})});
     const d=await r.json();
     showMsg('auto-msg',d.message||'',!d.ok);
   }catch(e){showMsg('auto-msg','请求失败: '+e.message,true)}
@@ -1339,7 +2009,7 @@ async function saveWindow(){
   const s=document.getElementById('win-start').value;
   const e=document.getElementById('win-end').value;
   try{
-    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sign_window_start:s,sign_window_end:e})});
+    const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sign_window_start:s,sign_window_end:e,account:currentAccount})});
     const d=await r.json();
     showMsg('window-msg',d.message||'保存失败',!d.ok);
   }catch(e){showMsg('window-msg','请求失败: '+e.message,true)}
@@ -1349,10 +2019,12 @@ async function saveWindow(){
 async function updateToken(){
   const tk=document.getElementById('new-token').value.trim();
   if(!tk){alert('Token 不能为空');return}
-  const r=await fetch('/api/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:tk})});
-  const d=await r.json();
-  showMsg('token-msg',d.message||'',!d.ok);
-  if(d.ok){document.getElementById('new-token').value='';setTimeout(refresh,1000)}
+  try{
+    const r=await fetch('/api/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:tk,account:currentAccount})});
+    const d=await r.json();
+    showMsg('token-msg',d.message||'',!d.ok);
+    if(d.ok){document.getElementById('new-token').value='';setTimeout(refresh,1000)}
+  }catch(e){showMsg('token-msg','请求失败: '+e.message,true)}
 }
 
 async function updatePassword(){
@@ -1388,6 +2060,45 @@ def _public_config(cfg):
     """下发用的配置:去掉 uuid / device_id / user_id 等账号标识。"""
     cfg = cfg or {}
     return {key: cfg.get(key) for key in PUBLIC_CONFIG_FIELDS}
+
+
+def _requested_account_id():
+    """从 query 或 JSON/form body 取 account 参数(没传返回空串)。"""
+    raw = request.args.get("account")
+    if raw is None:
+        data = request.get_json(silent=True) or {}
+        if isinstance(data, dict):
+            raw = data.get("account")
+    if raw is None:
+        raw = request.form.get("account")
+    return str(raw).strip() if raw is not None else ""
+
+
+def _api_account(allow_empty=False):
+    """解析 API 请求要操作的账户。返回 (account_id, error_response)。
+
+    - 缺省 → 当前账户; 多账户模式下一个账户都没有时:
+      allow_empty=True 返回 ""(例如 /api/status 展示空状态), 否则 400
+    - 指定了不存在的账户(含路径穿越等非法 id) → 404
+    - 环境变量单账户模式(LEGACY_MODE): 缺省或 "default" → "default", 其它 404
+    """
+    raw = _requested_account_id()
+    if LEGACY_MODE:
+        if raw in ("", "default"):
+            return "default", None
+        return None, (jsonify({"ok": False, "message": "账号不存在"}), 404)
+    with _accounts_lock:
+        reg = _load_registry()
+    if not raw:
+        cur = reg.get("current") or ""
+        if cur:
+            return cur, None
+        if allow_empty:
+            return "", None
+        return None, (jsonify({"ok": False, "message": "尚未添加账户,请先在「账户管理」里新增账户"}), 400)
+    if not _find_account(raw, reg):
+        return None, (jsonify({"ok": False, "message": "账号不存在"}), 404)
+    return raw, None
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -1429,33 +2140,247 @@ def dashboard():
 @app.route("/api/status")
 @login_required
 def api_status():
-    cfg = signin.load_config() or {}
+    account_id, err = _api_account(allow_empty=True)
+    if err:
+        return err
+    overview = _accounts_overview()
+    if not account_id:
+        return jsonify({
+            "signin": build_signin_status(None),
+            "config": _public_config(signin.default_config()),
+            "token": {"exists": False},
+            "scheduler": get_scheduler_status(None),
+            "pid": os.getpid(),
+            "last_log": [],
+            "accounts": overview["accounts"],
+            "current": overview["current"],
+            "account": "",
+        })
+    paths = _resolve_paths(account_id)
+    cfg = signin.load_config(path=paths["config"]) or {}
     return jsonify({
-        "signin": build_signin_status(),
+        "signin": build_signin_status(account_id),
         "config": _public_config(cfg),
-        "token": read_token_info(),
-        "scheduler": get_scheduler_status(),
+        "token": read_token_info(account_id),
+        "scheduler": get_scheduler_status(account_id),
         "pid": os.getpid(),
-        "last_log": read_logs(3),
+        "last_log": read_logs(3, account_id=account_id),
+        "accounts": overview["accounts"],
+        "current": overview["current"],
+        "account": account_id,
+    })
+
+
+@app.route("/api/accounts", methods=["GET", "POST"])
+@login_required
+def api_accounts():
+    """GET: 账户列表 + current; POST: 校验 Token 后新增账户(或已存在则切换)。"""
+    if request.method == "GET":
+        overview = _accounts_overview()
+        return jsonify({"ok": True, "current": overview["current"], "accounts": overview["accounts"]})
+
+    if LEGACY_MODE:
+        return jsonify({"ok": False, "message": "当前为环境变量单账户模式,不支持多账户管理"}), 400
+    data = request.get_json(silent=True) or request.form or {}
+    new_token = (data.get("token") or "").strip()
+    if not new_token:
+        return jsonify({"ok": False, "message": "Token 不能为空"}), 400
+    raw_name = data.get("name")
+    if raw_name is not None and str(raw_name).strip() != "":
+        name = _validate_account_name(raw_name)
+        if not name:
+            return jsonify({"ok": False, "message": f"账户名称需为 1~{ACCOUNT_NAME_MAX} 个字符"}), 400
+    else:
+        name = ""
+
+    # 先把新账户 config 定下来: 全新默认配置 + 继承当前已有账户的公共设置;
+    # 没有任何账户时只读 DEFAULT_CONFIG, 不读 legacy config.json
+    # (否则会把旧账号的 uuid/device_id/窗口带进新账户)
+    new_cfg = dict(signin.default_config())
+    with _accounts_lock:
+        reg = _load_registry()
+    cur_entry = _find_account(reg.get("current") or "", reg)
+    if cur_entry:
+        cur_cfg = signin.load_config(path=_account_paths(cur_entry["id"])["config"]) or {}
+        for key in ("host", "timezone", "sign_window_start", "sign_window_end", "auto_signin"):
+            if cur_cfg.get(key) is not None:
+                new_cfg[key] = cur_cfg[key]
+    new_cfg["user_id"] = ""
+    # 每个账户独立生成非空随机 uuid / device_id(不能留空: status/claim 接口为空会 401)
+    new_cfg["uuid"] = str(uuid.uuid4())
+    new_cfg["device_id"] = _random_device_id()
+
+    # 先校验 Token(只读请求), 失败不落盘; 校验用的 cfg 就是将要保存的新账户 cfg
+    try:
+        info = signin.fetch_user_info(new_token, cfg=new_cfg) or {}
+    except Exception as e:  # noqa: BLE001
+        return jsonify({
+            "ok": False,
+            "message": f"Token 校验未通过,未保存: {e}",
+            "real_user_id": None,
+        }), 200
+    real_user_id = info.get("real_user_id")
+    if not info.get("ok") or not real_user_id:
+        reason = info.get("message") or "服务端未返回账号信息"
+        return jsonify({
+            "ok": False,
+            "message": f"Token 无效,未保存: {reason}",
+            "real_user_id": None,
+        }), 200
+    aid = _safe_account_id(real_user_id)
+    if not aid:
+        return jsonify({"ok": False, "message": "服务端返回的账号 ID 格式不支持"}), 400
+
+    with _accounts_lock:
+        reg = _load_registry()
+        existing = _find_account(aid, reg)
+        if existing:
+            reg["current"] = aid
+            _save_registry(reg)
+            return jsonify({
+                "ok": True,
+                "existed": True,
+                "message": f"该账户已存在,已切换到「{existing.get('name') or aid}」",
+                "current": aid,
+                "account": dict(existing),
+            })
+        paths = _account_paths(aid)
+        _ensure_accounts_root()
+        os.makedirs(paths["dir"], exist_ok=True)
+        _ensure_dir_private(paths["dir"])
+        new_cfg["user_id"] = aid
+        try:
+            _write_private_file(paths["token"], new_token)
+            signin.save_config(new_cfg, path=paths["config"])
+            signin.save_state(
+                {"real_user_id": aid, "real_user_id_synced_at": int(time.time())},
+                path=paths["state"],
+            )
+            _write_private_file(paths["log"], "")
+        except Exception as e:  # noqa: BLE001
+            shutil.rmtree(paths["dir"], ignore_errors=True)
+            return jsonify({"ok": False, "message": f"保存账户失败: {e}"}), 500
+        entry = {"id": aid, "name": name or aid, "created_at": int(time.time())}
+        reg["accounts"].append(entry)
+        reg["current"] = aid
+        _save_registry(reg)
+
+    _ensure_logger(aid).info(f"新增账户: {entry['name']}({aid})")
+    return jsonify({
+        "ok": True,
+        "existed": False,
+        "message": f"已新增账户「{entry['name']}」并切换到该账户",
+        "current": aid,
+        "account": dict(entry),
+    })
+
+
+@app.route("/api/accounts/switch", methods=["POST"])
+@login_required
+def api_accounts_switch():
+    if LEGACY_MODE:
+        return jsonify({"ok": False, "message": "当前为环境变量单账户模式,不支持多账户管理"}), 400
+    data = request.get_json(silent=True) or request.form or {}
+    aid = str(data.get("id") or "").strip()
+    with _accounts_lock:
+        reg = _load_registry()
+        entry = _find_account(aid, reg) if _safe_account_id(aid) else None
+        if not entry:
+            return jsonify({"ok": False, "message": "账号不存在"}), 404
+        reg["current"] = aid
+        _save_registry(reg)
+    _ensure_logger(aid).info(f"切换账户: {entry.get('name') or aid}({aid})")
+    return jsonify({
+        "ok": True,
+        "message": f"已切换到「{entry.get('name') or aid}」",
+        "current": aid,
+        "account": dict(entry),
+    })
+
+
+@app.route("/api/accounts/delete", methods=["POST"])
+@login_required
+def api_accounts_delete():
+    if LEGACY_MODE:
+        return jsonify({"ok": False, "message": "当前为环境变量单账户模式,不支持多账户管理"}), 400
+    data = request.get_json(silent=True) or request.form or {}
+    aid = str(data.get("id") or "").strip()
+    with _accounts_lock:
+        reg = _load_registry()
+        entry = _find_account(aid, reg) if _safe_account_id(aid) else None
+        if not entry:
+            return jsonify({"ok": False, "message": "账号不存在"}), 404
+        reg["accounts"] = [a for a in reg["accounts"] if a.get("id") != aid]
+        if reg.get("current") == aid:
+            reg["current"] = reg["accounts"][0]["id"] if reg["accounts"] else ""
+        _save_registry(reg)
+        new_current = reg.get("current") or ""
+    # 只删除注册表里查到过的账户目录(再次校验 id + 目录必须落在 accounts/ 下)
+    safe = _safe_account_id(aid)
+    if safe:
+        target = os.path.abspath(_account_dir(safe))
+        root = os.path.abspath(ACCOUNTS_DIR)
+        if target.startswith(root + os.sep):
+            shutil.rmtree(target, ignore_errors=True)
+            _drop_logger(safe)
+    # 清掉该账户的 7 天面板缓存(否则 TTL 内重建同 id 会读到旧缓存)
+    with _days_cache_lock:
+        _days_cache.pop(aid, None)
+    _ensure_logger().info(f"删除账户: {entry.get('name') or aid}({aid})")
+    return jsonify({
+        "ok": True,
+        "message": f"已删除账户「{entry.get('name') or aid}」",
+        "current": new_current,
+    })
+
+
+@app.route("/api/accounts/rename", methods=["POST"])
+@login_required
+def api_accounts_rename():
+    if LEGACY_MODE:
+        return jsonify({"ok": False, "message": "当前为环境变量单账户模式,不支持多账户管理"}), 400
+    data = request.get_json(silent=True) or request.form or {}
+    aid = str(data.get("id") or "").strip()
+    name = _validate_account_name(data.get("name"))
+    if not name:
+        return jsonify({"ok": False, "message": f"账户名称需为 1~{ACCOUNT_NAME_MAX} 个字符"}), 400
+    with _accounts_lock:
+        reg = _load_registry()
+        entry = _find_account(aid, reg) if _safe_account_id(aid) else None
+        if not entry:
+            return jsonify({"ok": False, "message": "账号不存在"}), 404
+        entry["name"] = name
+        _save_registry(reg)
+    return jsonify({
+        "ok": True,
+        "message": f"账户已改名为「{name}」",
+        "current": reg.get("current") or "",
+        "account": dict(entry),
     })
 
 
 @app.route("/api/logs")
 @login_required
 def api_logs():
+    account_id, err = _api_account(allow_empty=True)
+    if err:
+        return err
     try:
         n = int(request.args.get("lines", 30))
     except (TypeError, ValueError):
         n = 30
     n = max(1, min(n, 500))
-    return jsonify({"lines": read_logs(n)})
+    return jsonify({"lines": read_logs(n, account_id=account_id or None), "account": account_id})
 
 
 @app.route("/api/signin/run", methods=["POST"])
 @login_required
 def api_signin_run():
     """立即签到(同步执行,返回本次结果)。"""
-    result = run_signin_once(reason="manual")
+    account_id, err = _api_account()
+    if err:
+        return err
+    result = run_signin_once(reason="manual", account_id=account_id)
     res = result.get("result")
     message = result.get("message") or ""
     if res == "claimed":
@@ -1474,7 +2399,7 @@ def api_signin_run():
         "points": result.get("points", 0),
         "day_no": result.get("day_no", 0),
         "streak": result.get("streak", 0),
-        "signin": build_signin_status(),
+        "signin": build_signin_status(account_id),
     })
 
 
@@ -1482,7 +2407,11 @@ def api_signin_run():
 @login_required
 def api_config():
     """GET:读配置;POST:改签到区间 / 自动签到开关。"""
-    cfg = signin.load_config() or {}
+    account_id, err = _api_account()
+    if err:
+        return err
+    paths = _resolve_paths(account_id)
+    cfg = signin.load_config(path=paths["config"]) or {}
     if request.method == "GET":
         return jsonify({"ok": True, "config": _public_config(cfg)})
 
@@ -1531,13 +2460,13 @@ def api_config():
 
     if changed:
         try:
-            signin.save_config(cfg)
+            signin.save_config(cfg, path=paths["config"])
         except Exception as e:  # noqa: BLE001
             return jsonify({"ok": False, "message": f"保存配置失败: {e}"}), 500
-        _ensure_logger().info(f"配置已更新: {', '.join(changed)}")
+        _ensure_logger(account_id).info(f"配置已更新: {', '.join(changed)}")
         # 区间变了, 之前摇好的执行时刻作废, 让下一次调度重新摇
         if any(item.startswith("sign_window_") for item in changed):
-            _clear_target_state()
+            _clear_target_state(account_id=account_id)
 
     return jsonify({
         "ok": True,
@@ -1546,7 +2475,7 @@ def api_config():
     })
 
 
-def _clear_cached_user_id():
+def _clear_cached_user_id(account_id=None):
     """清掉状态文件里缓存的"当前账号"(real_user_id)。
 
     Token 校验失败时必须清: 否则仪表盘「服务状态 → 当前账号」还显示着旧账号,
@@ -1554,38 +2483,48 @@ def _clear_cached_user_id():
     用 update_state 的字段级删除语义(remove), 不整份覆盖状态文件。
     """
     try:
-        _update_state(remove=["real_user_id", "real_user_id_synced_at"])
+        _update_state(remove=["real_user_id", "real_user_id_synced_at"], account_id=account_id)
     except Exception as e:  # noqa: BLE001
-        _ensure_logger().warning(f"清空状态文件里的当前账号失败: {e}")
+        _ensure_logger(account_id).warning(f"清空状态文件里的当前账号失败: {e}")
 
 
 @app.route("/api/token", methods=["POST"])
 @login_required
 def api_token():
-    """校验并保存 JWT(只校验可用性,不发签到请求)。
+    """校验并保存 JWT 到指定账户(缺省=当前账户;只校验可用性,不发签到请求)。
 
     顺序是**先校验、后落盘**:
         1. 发 1 个只读请求 GET /v1/api/user/info,校验这个 token 还能不能用
-        2. 校验通过才写 token.txt(strip + 600 权限)
+        2. 校验通过才写该账户的 token.txt(strip + 600 权限)
         3. 校验失败 -> **原来的 token 文件保持不动**
            (以前是"先写盘再校验", 粘贴时多复制一个字符就会把能用的好 token 顶掉,
             服务直接变成"无 token")
+
+    多账户模式下还会检查 Token 归属: 识别出的 realUserID 必须等于该账户 id,
+    否则返回 400 提示用「新增账户」—— 避免把 A 账号的 Token 存进 B 账号目录。
+    (迁移出来的 "default" 账户没有 realUserID 可对, 沿用旧行为允许保存并回写 user_id。)
 
     校验失败时还会清掉状态文件里缓存的 real_user_id, 免得仪表盘显示旧账号误导用户。
 
     明确**不做**:续期 token、查签到状态、领积分、动调度线程状态机。
     换句话说,保存 Token 只回答"这个 cookie 还能不能用",不消耗签到机会。
     """
+    account_id, err = _api_account()
+    if err:
+        return err
+    paths = _resolve_paths(account_id)
     data = request.get_json(silent=True) or request.form or {}
     new_token = (data.get("token") or "").strip()
     if not new_token:
         return jsonify({"ok": False, "message": "Token 不能为空"}), 400
 
+    cfg = signin.load_config(path=paths["config"]) or {}
+
     # 1) 先校验(唯一的网络请求: 只读的账号信息查询)
     try:
-        info = signin.fetch_user_info(new_token) or {}
+        info = signin.fetch_user_info(new_token, cfg=cfg) or {}
     except Exception as e:  # noqa: BLE001
-        _clear_cached_user_id()
+        _clear_cached_user_id(account_id)
         return jsonify({
             "ok": False,
             "message": f"Token 校验未通过,未保存(原 Token 文件未改动): {e}",
@@ -1595,16 +2534,31 @@ def api_token():
     real_user_id = info.get("real_user_id")
     if not info.get("ok") or not real_user_id:
         reason = info.get("message") or "服务端未返回账号信息"
-        _clear_cached_user_id()
+        _clear_cached_user_id(account_id)
         return jsonify({
             "ok": False,
             "message": f"Token 无效,未保存(原 Token 文件未改动): {reason}",
             "real_user_id": None,
         }), 200
 
-    # 2) 校验通过 -> 这时才落盘(token.txt 保持 strip + 600 权限)
+    real_user_id = str(real_user_id)
+
+    # 多账户模式: Token 必须属于该账户。
+    # default 账户(迁移时未识别出身份)只在 config.user_id 为空、或与 token 一致时放行;
+    # config.user_id 一旦已有值就按已识别账户对待, 不一致直接拒绝(避免与其它账户重复)。
+    if not LEGACY_MODE and real_user_id != account_id:
+        existing_uid = str(cfg.get("user_id") or "").strip()
+        default_exempt = account_id == "default" and (not existing_uid or existing_uid == real_user_id)
+        if not default_exempt:
+            return jsonify({
+                "ok": False,
+                "message": f"该 Token 属于另一个账号({real_user_id}),请用「新增账户」添加或先切换到对应账户",
+                "real_user_id": real_user_id,
+            }), 400
+
+    # 2) 校验通过 -> 这时才落盘(account 的 token.txt 保持 strip + 600 权限)
     try:
-        signin.save_token(new_token)
+        signin.save_token(new_token, path=paths["token"])
     except Exception as e:  # noqa: BLE001
         return jsonify({
             "ok": False,
@@ -1612,31 +2566,35 @@ def api_token():
             "real_user_id": None,
         }), 500
 
-    real_user_id = str(real_user_id)
-
     # 把识别到的账号回写进配置(换账号后不用改配置)
     synced = False
     try:
-        cfg = signin.load_config() or {}
+        cfg = signin.load_config(path=paths["config"]) or {}
         if str(cfg.get("user_id") or "") != real_user_id:
             cfg["user_id"] = real_user_id
-            signin.save_config(cfg)
+            signin.save_config(cfg, path=paths["config"])
             synced = True
     except Exception as e:  # noqa: BLE001
-        _ensure_logger().warning(f"同步 user_id 到配置失败: {e}")
+        _ensure_logger(account_id).warning(f"同步 user_id 到配置失败: {e}")
 
     # 缓存到状态文件,供 /api/status 展示(展示时不发网络请求)
     try:
-        _update_state(real_user_id=real_user_id, real_user_id_synced_at=int(time.time()))
+        _update_state(
+            real_user_id=real_user_id,
+            real_user_id_synced_at=int(time.time()),
+            account_id=account_id,
+        )
     except Exception as e:  # noqa: BLE001
-        _ensure_logger().warning(f"写账号信息到状态文件失败: {e}")
+        _ensure_logger(account_id).warning(f"写账号信息到状态文件失败: {e}")
 
     message = (
         f"Token 可用 · 账号 realUserID 已同步({real_user_id})"
         if synced
         else f"Token 可用 · 账号已识别(realUserID={real_user_id})"
     )
-    _ensure_logger().info(f"Token 已保存并校验通过,账号 realUserID={real_user_id}(user_id_synced={synced})")
+    _ensure_logger(account_id).info(
+        f"Token 已保存并校验通过,账号 realUserID={real_user_id}(user_id_synced={synced})"
+    )
     return jsonify({
         "ok": True,
         "message": message,
@@ -1665,8 +2623,12 @@ if __name__ == "__main__":
     # 启动前:确保 token 文件存在(空文件也行,Web 界面会引导填)
     token_status = ensure_token_file()
     if token_status == "created":
-        print(f"\n⚠️  Token 文件不存在,已自动创建空文件: {TOKEN_FILE}", file=sys.stderr)
+        _token_paths = _legacy_paths() if LEGACY_MODE else _resolve_paths(None)
+        _shown_token = _token_paths["token"] if _token_paths else TOKEN_FILE
+        print(f"\n⚠️  Token 文件不存在,已自动创建空文件: {_shown_token}", file=sys.stderr)
         print("   登录 Web 后在「更新 Token」填入即可,无需重启\n", file=sys.stderr)
+    elif token_status == "no_account":
+        print("\n⚠️  尚未添加任何账户: 登录 Web 后在「账户管理」里粘贴 Token 新增账户\n", file=sys.stderr)
 
     # 单进程架构:Web 启动时拉起签到调度线程
     # 线程第一轮立即判断:今天该签还没签 → 立刻补签,不等 30 秒轮询

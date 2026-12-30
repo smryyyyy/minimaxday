@@ -7,5 +7,5 @@
   "sign_window_end": "02:00",
   "timezone": "Asia/Shanghai",
   "auto_signin": true,
-  "_说明": "user_id = 账号的 realUserID,自动获取,一般不用手填(在 Web 界面「更新 Token」里粘一次 Token 就自动识别并写回这里); uuid / device_id = 设备指纹,服务端不校验,留着是为了指纹稳定,留空即可。复制成 config.json 后不用改任何账号标识。"
+  "_说明": "user_id = 账号的 realUserID,自动获取,一般不用手填(在 Web 界面「更新 Token」里粘一次 Token 就自动识别并写回这里); uuid / device_id = 设备指纹,必须非空(status/claim 签到接口为空会 401; 多账户/迁移/签到前会自动生成随机值,留空没关系)。复制成 config.json 后不用改任何账号标识。"
 }

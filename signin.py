@@ -305,13 +305,14 @@ def default_config() -> dict:
     return dict(DEFAULT_CONFIG)
 
 
-def load_config() -> dict:
+def load_config(path: Optional[str] = None) -> dict:
     """读取配置文件并与默认配置合并(文件里的值优先)。
 
+    path 为 None 时用全局默认路径(config_path());传路径用于多账户(每账户独立 config.json)。
     文件不存在或损坏时返回默认配置,不抛异常。
     """
     cfg = default_config()
-    path = config_path()
+    path = config_path() if path is None else path
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -328,10 +329,10 @@ def load_config() -> dict:
     return cfg
 
 
-def save_config(cfg: dict) -> None:
-    """原子写配置文件(UTF-8,缩进 2)。"""
+def save_config(cfg: dict, path: Optional[str] = None) -> None:
+    """原子写配置文件(UTF-8,缩进 2;权限 600)。path 为 None 时写全局默认路径。"""
     payload = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
-    _atomic_write(config_path(), payload, mode=0o600)
+    _atomic_write(config_path() if path is None else path, payload, mode=0o600)
 
 
 # ===================== 凭据(token) =====================
@@ -342,9 +343,12 @@ def token_path() -> str:
     return os.environ.get("MINIMAX_TOKEN_FILE") or os.path.join(_script_dir(), "token.txt")
 
 
-def load_token() -> str:
-    """读取 token;文件不存在或为空时抛 RuntimeError(消息可直接展示给用户)。"""
-    path = token_path()
+def load_token(path: Optional[str] = None) -> str:
+    """读取 token;文件不存在或为空时抛 RuntimeError(消息可直接展示给用户)。
+
+    path 为 None 时用全局默认路径(token_path());传路径用于多账户。
+    """
+    path = token_path() if path is None else path
     try:
         with open(path, "r", encoding="utf-8") as f:
             raw = f.read().strip()
@@ -358,13 +362,14 @@ def load_token() -> str:
     return raw
 
 
-def save_token(token: str) -> None:
-    """写 token 到 token.txt(权限 600);token 为空则不写。"""
+def save_token(token: str, path: Optional[str] = None) -> None:
+    """写 token 到 token.txt(权限 600);token 为空则不写。path 为 None 时写全局默认路径。"""
     value = (token or "").strip()
+    target = token_path() if path is None else path
     if not value:
-        LOGGER.warning("token 为空,不写入 %s", token_path())
+        LOGGER.warning("token 为空,不写入 %s", target)
         return
-    _atomic_write(token_path(), value, mode=0o600)
+    _atomic_write(target, value, mode=0o600)
 
 
 def token_exp(token: str) -> Optional[int]:
@@ -621,11 +626,12 @@ def renew_token(
     token: str,
     cfg: Optional[dict] = None,
     session: Optional[Any] = None,
+    token_file: Optional[str] = None,
 ) -> dict:
     """续期 token。
 
     返回 {"ok", "new_token", "code", "message"};
-    成功时新 token 会自动写回 token.txt。
+    成功时新 token 会自动写回 token.txt(token_file 非 None 时写该路径,用于多账户)。
     """
     cfg = load_config() if cfg is None else cfg
     result: Dict[str, Any] = {
@@ -662,7 +668,7 @@ def renew_token(
             result["new_token"] = str(new_token)
             result["message"] = message or "续期成功"
             try:
-                save_token(result["new_token"])
+                save_token(result["new_token"], path=token_file)
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("新 token 写回文件失败: %s", exc)
                 result["message"] = f"{result['message']}(但新 token 写回文件失败: {exc})"
@@ -857,11 +863,17 @@ def run_checkin(
     cfg: Optional[dict] = None,
     logger: Optional[logging.Logger] = None,
     session: Optional[Any] = None,
+    token_file: Optional[str] = None,
+    config_file: Optional[str] = None,
+    state_file: Optional[str] = None,
 ) -> dict:
     """跑一次完整签到流程。
 
     顺序:读 token -> 续期(成功则用新 token 继续) -> 自动识别账号(user_id)
           -> 查签到面板 -> 今日可领则领取。
+
+    token_file / config_file / state_file 为 None 时沿用全局默认路径;
+    多账户场景由调用方传入每个账户自己的路径,保证所有读写都落在该账户目录里。
 
     返回 {"ok", "result", "message", "points", "day_no", "streak",
     "expire_at_ms", "token_exp", "token_renewed",
@@ -869,7 +881,7 @@ def run_checkin(
     result ∈ {claimed, already, no_token, error}。
     """
     log = logger or LOGGER
-    cfg = load_config() if cfg is None else cfg
+    cfg = load_config(path=config_file) if cfg is None else cfg
 
     result: Dict[str, Any] = {
         "ok": False,
@@ -892,7 +904,7 @@ def run_checkin(
     # 1) 取 token
     if token is None:
         try:
-            token = load_token()
+            token = load_token(path=token_file)
         except RuntimeError as exc:
             result["result"] = "no_token"
             result["message"] = str(exc)
@@ -915,7 +927,7 @@ def run_checkin(
 
     try:
         # 2) 续期(失败不中断,继续用原 token 试签到)
-        renew = renew_token(token, cfg=cfg, session=session)
+        renew = renew_token(token, cfg=cfg, session=session, token_file=token_file)
         if renew.get("ok") and renew.get("new_token"):
             token = renew["new_token"]
             result["token_renewed"] = True
@@ -937,7 +949,7 @@ def run_checkin(
         # 写失败只记 warning, 不影响签到结果。
         if user_id and result["user_id_source"] == "auto":
             try:
-                update_state(real_user_id=str(user_id))
+                update_state(path=state_file, real_user_id=str(user_id))
             except Exception as exc:  # noqa: BLE001
                 log.warning("写当前账号到状态文件失败: %s", exc)
 
@@ -958,7 +970,7 @@ def run_checkin(
             try:
                 new_cfg = dict(cfg)
                 new_cfg["user_id"] = user_id
-                save_config(new_cfg)
+                save_config(new_cfg, path=config_file)
                 log.info("user_id 已自动更新: %s -> %s", cfg_user_id or "(空)", user_id)
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("回写 user_id 到配置失败: %s", exc)
@@ -1021,7 +1033,7 @@ def run_checkin(
 
         # 6) 记状态(供 next_run_at 判断今天是否已签)
         if result["result"] in ("claimed", "already"):
-            _record_signin_state(cfg, result)
+            _record_signin_state(cfg, result, state_file=state_file)
         return _apply_notes(result, notes)
     finally:
         if own_session:
@@ -1052,12 +1064,13 @@ def state_path() -> str:
     )
 
 
-def load_state() -> dict:
+def load_state(path: Optional[str] = None) -> dict:
     """读签到状态;读不到或损坏都返回空字典。
 
+    path 为 None 时用全局默认路径(state_path());传路径用于多账户。
     底层原语(自己不加锁); 对外读请用 read_state()。
     """
-    path = state_path()
+    path = state_path() if path is None else path
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -1069,30 +1082,34 @@ def load_state() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def save_state(state: dict) -> None:
-    """原子写签到状态(底层原语, 自己不加锁); 对外写请用 update_state()。"""
+def save_state(state: dict, path: Optional[str] = None) -> None:
+    """原子写签到状态(底层原语, 自己不加锁); 对外写请用 update_state()。
+
+    path 为 None 时写全局默认路径(state_path());传路径用于多账户。
+    """
     payload = json.dumps(state or {}, ensure_ascii=False, indent=2) + "\n"
-    _atomic_write(state_path(), payload, mode=0o600)
+    _atomic_write(state_path() if path is None else path, payload, mode=0o600)
 
 
-def read_state() -> dict:
-    """在锁内读签到状态(避免读到写了一半的文件)。"""
+def read_state(path: Optional[str] = None) -> dict:
+    """在锁内读签到状态(避免读到写了一半的文件)。path 为 None 时读全局默认路径。"""
     with state_lock:
-        return load_state()
+        return load_state(path=path)
 
 
-def update_state(*, remove: Iterable[str] = (), **fields) -> dict:
+def update_state(*, remove: Iterable[str] = (), path: Optional[str] = None, **fields) -> dict:
     """锁内做 读-改-写: 重新读盘上最新 state, 合并本次字段, 再整份写回。
 
     - fields 里值为哨兵 _KEEP 表示"保留盘上原值, 本次不写这个字段"
     - remove 里的 key 从盘上状态里删掉
+    - path 为 None 时用全局默认路径(state_path());传路径用于多账户
     - 返回合并后的 state
 
     绝不用调用方手里的旧快照整份覆盖, 否则会把别的线程刚写的字段冲掉;
     写盘失败只记日志不抛(调用方都是"尽力而为"地记状态)。
     """
     with state_lock:
-        state = load_state()
+        state = load_state(path=path)
         for key, value in fields.items():
             if value is _KEEP:
                 continue
@@ -1100,18 +1117,19 @@ def update_state(*, remove: Iterable[str] = (), **fields) -> dict:
         for key in (remove or ()):
             state.pop(key, None)
         try:
-            save_state(state)
+            save_state(state, path=path)
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("写状态文件失败: %s", exc)
         return state
 
 
-def _record_signin_state(cfg: dict, result: dict) -> None:
-    """把一次签到结果写进状态文件(失败不影响主流程)。"""
+def _record_signin_state(cfg: dict, result: dict, state_file: Optional[str] = None) -> None:
+    """把一次签到结果写进状态文件(失败不影响主流程)。state_file 非 None 时写该路径。"""
     try:
         now = _now_in_tz(cfg)
         # 走 update_state: 锁内重新读盘再合并, 不会把 Web 层刚写的字段冲掉
         update_state(
+            path=state_file,
             last_signin_date=now.date().isoformat(),
             last_result=result.get("result"),
             last_points=result.get("points", 0),

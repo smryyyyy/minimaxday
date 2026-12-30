@@ -37,7 +37,7 @@
   - [路径约定](#路径约定)
   - [Token 获取](#token-获取)
   - [Web 端口与启动参数](#web-端口与启动参数)
-- [换账号](#换账号)
+- [多账户管理](#多账户管理)
 - [安全](#安全)
   - [默认是「公网可访问 + 明文 HTTP」](#默认是公网可访问--明文-http)
   - [nginx 反代 HTTPS 的最小配置](#nginx-反代-https-的最小配置)
@@ -64,8 +64,9 @@
 
 - **单进程架构**：Web + 签到调度在同一个 Python 进程，调度跑在后台线程，通过 `threading.Event` 控制启停。线程本身**没有独立 watchdog**——线程真死了只能靠守护进程把整个进程重启（宝塔 / systemd 都配了 `Restart`）
 - **JWT 鉴权**：直接用 MiniMax 接口的 JWT 鉴权机制（`token` 头 / query），免抓 Cookie
-- **保存即校验（先校验、后落盘）**：Web 改完 Token → 先发 1 个只读请求校验「这个 cookie 还能不能用」→ 通过了才写入 `token.txt` 并顺带自动识别账号（校验失败不覆盖原文件，**不消耗签到机会**），5 秒后仪表盘自动显示新结果；完整流程见[换账号](#换账号)
-- **换账号只换 Token**：账号 ID（`user_id`）自动识别，换账号不用改任何配置文件
+- **保存即校验（先校验、后落盘）**：Web 改完 Token → 先发 1 个只读请求校验「这个 cookie 还能不能用」→ 通过了才写入该账户的 `token.txt` 并顺带自动识别账号（校验失败不覆盖原文件，**不消耗签到机会**），5 秒后仪表盘自动显示新结果；完整流程见[多账户管理](#多账户管理)
+- **多账户管理**：Web 面板里可新增 / 删除 / 切换 / 改名账号；每个账户独立 Token、`user_id`、签到状态、日志、自动签到开关与执行时间区间，调度线程逐账户独立判断、互不串数据；旧单账户数据首次启动自动**复制**迁移（原文件保留，不丢已登录账号）。详见[多账户管理](#多账户管理)
+- **网页 logo**：登录页与面板页都带 favicon（浏览器标签页）与标题栏内联 SVG logo，纯模板内联，不涉及任何配置
 - **随机执行时刻**：在设定的时间区间内随机挑一个时刻执行，避免固定时间被服务端识别成机器人
 - **Web 仪表盘 · 状态如实显示**：密码登录，看状态 / 手动签到 / 改 Token / 开关自动签到 / 看实时日志，5 秒自动刷新；状态直接读线程标志位 + 状态文件，不会「显示运行但实际死了」（状态文件是磁盘快照，异常断电时可能滞后一次）
 - **Token 自愈**：Token 快过期时自动调用续期接口换新 JWT，有效期重置为「当前时间 + 40 天」；细节见[Token 过期了怎么办](#token-过期了怎么办)
@@ -87,7 +88,7 @@
 pip3 install -r requirements.txt
 
 # 2. 复制配置模板（账号信息不用手填，粘 Token 时自动识别）
-#    user_id 自动获取；uuid / device_id 服务端不校验，留着只为指纹稳定 → 详见「配置说明」
+#    user_id 自动获取；uuid / device_id 自动生成随机非空值（为空会导致签到接口 401）→ 详见「配置说明」
 cp config.json.example config.json
 chmod 600 config.json
 
@@ -96,14 +97,20 @@ chmod 600 config.json
 
 # 4. 启动（脚本所在目录就是数据目录，不用 sudo）
 python3 keepalive-web.py
-# 首次启动会打印初始密码到 stderr（形如 "初始密码: s-0BmGBUHy_qog"），浏览器打开 http://localhost:35235 用它登录 → 「更新 Token」粘 JWT → 保存
+# 首次启动会打印初始密码到 stderr（形如 "初始密码: s-0BmGBUHy_qog"），浏览器打开 http://localhost:35235 用它登录
+# → 「账户管理」卡片里粘贴 JWT → 点「新增账户」（全新部署 / 没有任何旧数据时走这条）
+# → 已有旧单账户数据（token.txt / config.json）的部署首次启动会自动迁移成第一个账户，不用重复添加
 ```
 
 > [!TIP]
 > 想要换端口：`python3 keepalive-web.py --port 12345`
 > 想要预设密码：`python3 keepalive-web.py --password "your-password"`
 
-登录后建议顺手核对三样东西：
+> [!NOTE]
+> **全新部署**是空账户状态：先登录 → 「账户管理」卡片粘贴 JWT → 「新增账户」（保存前会先校验 Token，失败不落盘）。
+> 已有旧单账户数据（根目录 `token.txt` / `config.json` / `.signin-state.json`）的部署，首次启动会自动迁移成第一个账户，无需新增；之后可在「账户管理」里改名或继续「新增账户」添加更多账号。
+
+新增账户后建议顺手核对三样东西：
 
 1. 「每日签到」卡片里状态点变绿 → 说明 Token 有效、签到成功
 2. 「未来 7 天」面板出现小方块 → 说明签到状态接口通了
@@ -229,7 +236,7 @@ streak = day_no - (今天这一格还没领 ? 1 : 0)
 - 到点且 `auto_signin` 开启 → 调 `signin.run_checkin()` → 结果写进状态文件
 - **进程启动时**：如果按规则今天该签还没签 → **立即补签**，不等 30 秒轮询
 - 用户点「立即签到」→ 走同一个 `signin.run_checkin()`，同步更新状态文件
-- 用户改 Token → **先校验可用性**（1 个只读请求，不签到；校验失败则原 `token.txt` 原样不动、不覆盖）→ 通过才写文件 + 账号自动识别，状态 / 日志 5 秒内可见；完整流程见[换账号](#换账号)
+- 用户改 Token → **先校验可用性**（1 个只读请求，不签到；校验失败则原 `token.txt` 原样不动、不覆盖）→ 通过才写文件 + 账号自动识别，状态 / 日志 5 秒内可见；完整流程见[多账户管理](#多账户管理)
 
 ### 状态机
 
@@ -262,7 +269,7 @@ scp signin.py keepalive-web.py requirements.txt config.json.example root@<服务
 ```
 
 > [!NOTE]
-> `config.json` 也一起传（里面是 host / 签到区间，账号 `user_id` 粘一次 Token 就自动写入），或者部署完在 Web 界面里改。传模板 `config.json.example` 也行，服务器上 `cp config.json.example config.json` 即可，`user_id` / `uuid` / `device_id` 留空不影响运行。
+> `config.json` 也一起传（里面是 host / 签到区间，账号 `user_id` 粘一次 Token 就自动写入），或者部署完在 Web 界面里改。传模板 `config.json.example` 也行，服务器上 `cp config.json.example config.json` 即可，`user_id` 留空不影响运行；`uuid` / `device_id` 在首次迁移 / 新增账户时会自动补成随机非空值（为空会导致签到接口 401）。
 
 > [!WARNING]
 > `config.json` 含账号标识，已经写进 `.gitignore`，**不要提交进仓库**（仓库里只留 `config.json.example` 模板）。
@@ -346,6 +353,12 @@ tail -f <项目路径>/signin.log
 
 所有可调项都在 `config.json`（推荐直接改这个文件，或在 Web 界面的「每日签到」卡片里改区间和开关）。
 
+> **多账户模式**下每个账户各有一份 `accounts/<id>/config.json`（字段与旧 `config.json` 完全相同：
+> `host` / `uuid` / `device_id` / `user_id` / `sign_window_start` / `sign_window_end` / `timezone` / `auto_signin`），
+> 在 Web 界面切换账户后改的区间 / 自动签到开关只作用于当前账户；新增账户时新 config 继承当前账户的
+> `host` / `timezone` / 签到区间 / `auto_signin`，`user_id` 填新账户的 realUserID，`uuid` / `device_id` 每个账户独立随机生成（uuid4 + 8 位数字串，**必须非空**，为空会导致签到接口 401）。
+> 根目录的 `config.json` 只在旧单账户模式（设置了 `MINIMAX_TOKEN_FILE` / `MINIMAX_CONFIG_FILE` / `MINIMAX_SIGNIN_STATE_FILE`）或首次迁移前存在。
+
 **首次部署先复制模板**：
 
 ```bash
@@ -359,8 +372,8 @@ chmod 600 config.json
 | 字段 | 含义 | 默认 / 备注 |
 |---|---|---|
 | `host` | 接口域名 | `agent.minimax.cn`（国内站） |
-| `uuid` | 设备 UUID | 设备指纹，服务端不校验 |
-| `device_id` | 设备 ID | 设备指纹，服务端不校验 |
+| `uuid` | 设备 UUID | 自动生成 uuid4 随机值（非空，每个账户独立）；为空会导致 status/claim 401 |
+| `device_id` | 设备 ID | 自动生成 8 位随机数字串（非空）；为空会导致 status/claim 401 |
 | `user_id` | 账号 realUserID | 自动获取，一般不用手填 |
 | `sign_window_start` | 签到区间开始 | `HH:MM`，默认 `00:30` |
 | `sign_window_end` | 签到区间结束 | `HH:MM`，默认 `02:00` |
@@ -368,13 +381,13 @@ chmod 600 config.json
 | `timezone` | 时区 | `Asia/Shanghai` |
 
 > [!NOTE]
-> `host` 的国际站域名是 `agent.minimaxi.com`；`uuid` / `device_id` 留着只是为了指纹稳定，留空即可；`user_id` 自动获取，一般不用手填（见下方说明）。`timezone` 决定「今天」的判断、「下次执行时间」和 Token 过期时间的显示，服务器不在 +08:00 也不会偏。
+> `host` 的国际站域名是 `agent.minimaxi.com`；`uuid` / `device_id` **必须非空**（minimax-cloud 的 status/claim 接口要求，为空一律 HTTP 401），新增账户 / 旧数据迁移时会自动生成随机值（uuid4 / 8 位数字），每次签到前若发现为空也会自动补齐并写回该账户的 `config.json`；`user_id` 自动获取，一般不用手填（见下方说明）。`timezone` 决定「今天」的判断、「下次执行时间」和 Token 过期时间的显示，服务器不在 +08:00 也不会偏。
 
 > [!IMPORTANT]
 > `user_id` 现在自动获取，不用手填。在 Web 界面「更新 Token」里粘一次 Token，服务端会用 `GET /v1/api/user/info` 查出这个 Token 属于哪个账号，把返回的 `realUserID` 自动写回 `config.json` 的 `user_id`；之后每次签到也会先自动核对一次，**换账号只换 Token，配置不用动**。仪表盘「服务状态 → 当前账号」显示的就是这串数字，可以拿它确认现在是哪个账号在签到。
 
 > [!WARNING]
-> `user_id` 必须是 realUserID，不能是昵称 / displayName，也不是 JWT 里的 `user.id`。实测这两者是两套不同的编号（JWT 里的 `user.id` 填进去一样 401）。现在不会再让你手填，但如果你手动改过这个字段，请改成 `user/info` 返回的 `realUserID`。`uuid` / `device_id` 实测**服务端完全不校验**，填随机值也能签到，留着只是为了指纹稳定。
+> `user_id` 必须是 realUserID，不能是昵称 / displayName，也不是 JWT 里的 `user.id`。实测这两者是两套不同的编号（JWT 里的 `user.id` 填进去一样 401）。现在不会再让你手填，但如果你手动改过这个字段，请改成 `user/info` 返回的 `realUserID`。`uuid` / `device_id` 实测 `user/info` 与 `renewal` 不校验，但 minimax-cloud 的 `status` / `claim`（签到）接口**要求非空**，留空一律 HTTP 401 —— 这正是「续期成功、查询签到状态 401」的另一个原因（程序已自动生成 / 兜底补齐，无需手填）。
 
 ### 签到时间区间
 
@@ -391,23 +404,43 @@ chmod 600 config.json
 
 ### 路径约定
 
-所有数据文件默认在**脚本同目录**（`os.path.dirname(os.path.abspath(__file__))`），可用环境变量覆盖：
+所有数据文件默认在**脚本同目录**（`os.path.dirname(os.path.abspath(__file__))`，也就是数据目录）；可用 `MINIMAX_DATA_DIR` 把整个数据目录挪到别处，或按文件用环境变量覆盖：
 
-| 文件 | 默认位置 | 环境变量覆盖 | 权限 |
+| 文件 / 目录 | 默认位置 | 环境变量覆盖 | 权限 |
 |---|---|---|---|
 | `signin.py` | 脚本目录 | — | 755 |
 | `keepalive-web.py` | 脚本目录 | — | 755 |
 | `requirements.txt` | 脚本目录 | — | 644 |
-| `config.json` | 脚本目录 | `MINIMAX_CONFIG_FILE` | **600** |
+| `accounts.json` | 数据目录 | 跟随 `MINIMAX_DATA_DIR` | **600** |
+| `accounts/<id>/token.txt` | 数据目录/accounts/<id>/ | — | **600** |
+| `accounts/<id>/config.json` | 数据目录/accounts/<id>/ | — | **600** |
+| `accounts/<id>/state.json` | 数据目录/accounts/<id>/ | — | **600** |
+| `accounts/<id>/signin.log` | 数据目录/accounts/<id>/ | — | **600** |
 | `config.json.example` | 脚本目录 | — | 644（模板，可以进仓库） |
-| `token.txt` | 脚本目录 | `MINIMAX_TOKEN_FILE` | **600** |
-| `.web-pass` | 脚本目录 | `MINIMAX_PASS_FILE` | 600 |
-| `.web-secret` | 脚本目录 | `MINIMAX_SECRET_FILE` | 600 |
-| `.signin-state.json` | 脚本目录 | `MINIMAX_SIGNIN_STATE_FILE` | 600 |
-| `signin.log` | 脚本目录 | `MINIMAX_LOG_FILE` | 644 |
+| `config.json`（旧单账户） | 数据目录 | `MINIMAX_CONFIG_FILE` | **600** |
+| `token.txt`（旧单账户） | 数据目录 | `MINIMAX_TOKEN_FILE` | **600** |
+| `.web-pass`（全局，所有账户共用） | 脚本目录 | `MINIMAX_PASS_FILE` | 600 |
+| `.web-secret`（全局） | 脚本目录 | `MINIMAX_SECRET_FILE` | 600 |
+| `.signin-state.json`（旧单账户） | 数据目录 | `MINIMAX_SIGNIN_STATE_FILE` | 600 |
+| `signin.log`（主日志，调度线程级消息） | 数据目录 | `MINIMAX_LOG_FILE` | 600 |
+
+多账户存储布局：
+
+```text
+<数据目录>/
+├── accounts.json                   # 注册表 {"current": "<id>", "accounts": [{"id","name","created_at"}]}
+├── accounts/<id>/token.txt         # 该账户的 JWT（账户 id = realUserID）
+├── accounts/<id>/config.json       # 该账户独立配置
+├── accounts/<id>/state.json        # 该账户独立签到状态（旧 .signin-state.json 的内容）
+└── accounts/<id>/signin.log        # 该账户独立日志
+```
 
 > [!NOTE]
-> 不再写 `/var/log/`：避免权限问题；服务器上用 `MINIMAX_LOG_FILE` 指向 `/var/log/...` 即可。
+> - 不再写 `/var/log/`：避免权限问题；服务器上用 `MINIMAX_LOG_FILE` 指向 `/var/log/...` 即可。
+> - **旧数据自动迁移**：首次启动时若 `accounts.json` 不存在、但存在旧的 `token.txt` / `config.json` / `.signin-state.json`，会自动把旧文件**复制**进 `accounts/<id>/`（`token.txt` → `token.txt`、`config.json` → `config.json`、`.signin-state.json` → `state.json`、`signin.log` → `signin.log`，权限 600）并生成 `accounts.json`（`current` = 该 id，`name` = id）。账户 id 取值顺序：`config.json` 的 `user_id` → 状态文件里的 `real_user_id` → 都没有则用 `"default"`。**旧文件保留原位不删**，升级不会把已登录账号弄丢。若旧 `config.json` 的 `uuid` / `device_id` 为空，迁移时会自动补随机值并写回 `accounts/<id>/config.json`（旧 `config.json` 不改）。
+> - **环境变量单账户模式**：只要设置了 `MINIMAX_TOKEN_FILE` / `MINIMAX_CONFIG_FILE` / `MINIMAX_SIGNIN_STATE_FILE` 中任一个，就保持旧的单账户行为（不做多账户、不迁移、沿用原路径解析），「账户管理」写操作返回 400，避免破坏老部署。
+> - 若既没有任何旧数据也没有 `accounts.json`：面板显示空账户状态，提示在「账户管理」里新增账户。
+> - 网页 logo / favicon 是模板里的内联 SVG，不涉及任何配置或文件。
 
 ### Token 获取
 
@@ -446,26 +479,48 @@ python3 keepalive-web.py --secure-cookie
 > [!NOTE]
 > 登录失败限流参数（都是环境变量，进程内生效，重启即失效）：`MINIMAX_LOGIN_MAX_FAILS`（默认 5 次）、`MINIMAX_LOGIN_LOCK_MINUTES`（默认 10 分钟）。
 
-## 换账号
+## 多账户管理
 
-**换账号只需换一个 Token，配置文件一个字都不用改。**
+Web 面板支持同时管理多个账号：每个账户独立保存 Token、`user_id`、签到状态、日志、自动签到开关与执行时间区间；调度线程每 30 秒轮询一次，**逐账户**独立算下次执行时间（沿用「执行时间区间内随机时刻」机制，默认窗口不变），到期的账户各自签到，互不串数据。
 
-操作步骤：
+### 面板操作
+
+- **切换账户**：面板顶部「账户管理」卡片下拉选择 → 立即切换（`POST /api/accounts/switch`），下方所有卡片（服务状态 / 每日签到 / 更新 Token / 实时日志）显示该账户的数据
+- **新增账户**：粘贴该账号的 JWT（可选填 1~30 字符名称）→ 点「新增账户」。保存前先发 1 个只读请求 `GET /v1/api/user/info` 校验（**失败不落盘**，不消耗签到机会），用返回的 `realUserID` 作为账户 id 建目录；新账户继承当前账户的 `host` / `timezone` / 签到区间 / `auto_signin`，`uuid` / `device_id` 每个账户独立随机生成（uuid4 + 8 位数字，非空）；若该账号已存在则只提示并切换，不覆盖原 Token
+- **改名 / 删除**：`POST /api/accounts/rename`（名称 1~30 字符）、`POST /api/accounts/delete`（删除该账户目录并从注册表移除；删的是当前账户则自动切到剩余第一个，删空后 `current` 为空）
+
+### 更新 Token（换账号）
+
+「更新 Token」卡片只作用于**当前选中的账户**，仍是「先校验、后落盘」：
 
 1. 用新账号登录 <https://agent.minimax.cn>，按[获取 Token](#token-获取)的方法抓到新 Token
-2. Web 界面「更新 Token」卡片里粘上新 Token → 点「保存 Token」
+2. 面板「更新 Token」卡片里粘上新 Token → 点「保存 Token」
 3. 保存时**先**只发 **1 个只读请求** `GET /v1/api/user/info`，纯粹回答「这个 cookie 还能不能用」（此刻还没落盘）
-  - 成功 → 提示「Token 可用 · 账号 realUserID 已同步(XXXX)」，Token 写入 `token.txt`，新账号的 `realUserID` 已自动写进 `config.json`
+  - 成功且识别出的 `realUserID` 与当前账户 id 一致 → 提示「Token 可用 · 账号 realUserID 已同步(XXXX)」（或「已识别」），Token 写入该账户的 `token.txt`，`realUserID` 回写该账户的 `config.json`
+  - 识别出的 `realUserID` 与当前账户 id 不同 → 返回 400，提示「该 Token 属于另一个账号，请用「新增账户」」——**不会**把 A 账号的 Token 存进 B 账号目录
   - 失败 → 提示「Token 无效,未保存(原 Token 文件未改动): <服务端原因>」（校验请求本身出错时提示「Token 校验未通过,未保存(原 Token 文件未改动): <原因>」），**不会**覆盖原来的 `token.txt`、**不会**触发任何签到请求，也不会消耗签到机会
-4. 仪表盘「服务状态 → 当前账号」会显示新账号的 realUserID，确认一下是不是你要的那个账号
+4. 仪表盘「服务状态 → 当前账号」会显示当前账户的 realUserID，确认一下是不是你要的那个账号
 5. 想立刻签一次 → 点「立即签到」（这才是真正跑签到流程的动作）
 
-之后每天的自动签到流程里，程序每轮都会先按当前 Token 自动核对一次账号；发现 Token 换了账号会自动改用新账号的 `user_id`，并把变化记进日志（`检测到账号切换,user_id 已自动更新`）。
+> 旧单账户模式（环境变量覆盖）下 `/api/token` 仍沿用旧行为：不校验 Token 归属，识别到哪个账号就同步 `user_id` 到配置。多账户模式里迁移出来的 `default` 账户**仅在其 `config.user_id` 为空（身份尚未识别）时**放行 Token（保存后把识别到的 realUserID 写入 `config.user_id`）；`config.user_id` 一旦已有值，Token 识别出的 realUserID 与它不一致同样返回 400 提示「该 Token 属于另一个账号，请用「新增账户」」。
 
 > [!IMPORTANT]
 > 「保存 Token」和「立即签到」是**两件事**：
 > 保存 Token = 只校验可用性（1 个只读请求，不签到；**先校验、通过后才写 `token.txt`**，校验失败不覆盖原文件）；
 > 立即签到 = 完整签到流程（续期 → 自动识别账号 → 查状态 → 领积分）。
+
+### 新 API 简述（全部需登录）
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /api/accounts` | 账户列表 + 当前账户（摘要含 id / name / current / today_signed / auto_signin / last_result） |
+| `POST /api/accounts` `{token, name?}` | 校验 Token 后新增账户（已存在则提示并切换） |
+| `POST /api/accounts/switch` `{id}` | 切换当前账户 |
+| `POST /api/accounts/delete` `{id}` | 删除账户（目录 + 注册表项；id 必须在注册表里查，防路径穿越） |
+| `POST /api/accounts/rename` `{id, name}` | 改名（1~30 字符） |
+| `GET /api/status` `/api/logs` `/api/signin/run` `/api/config` `/api/token` | 均接受可选 `account` 参数（query 或 JSON body；缺省=当前账户；不存在返回 404） |
+
+`/api/status` 额外返回 `accounts`（摘要数组）与 `current`；`/api/password` 保持全局（一个面板密码管所有账户）。
 
 ## 安全
 
@@ -517,9 +572,10 @@ python3 keepalive-web.py --host 127.0.0.1 --port 35235 --secure-cookie
 
 - **登录限流**：同一 IP 连续输错密码 5 次 → 锁 10 分钟，锁定期内给明确提示；登录成功计数清零。进程内实现，重启即失效（可接受）
 - **session cookie**：`HttpOnly`（JS 读不到）+ `SameSite=Lax`（浏览器默认挡住跨站 POST）
-- **敏感文件权限**：`token.txt` / `.web-pass` / `.web-secret` / `.signin-state.json` / `config.json` 一律 600；已存在的文件每次启动也会被纠正回 600
-- **不泄漏凭证**：`/api/status` 只下发前端真正用到的配置字段，不下发 `uuid` / `device_id` / `user_id`；仪表盘上的「当前账号」只显示账号编号 realUserID（不是 JWT、不含密钥），它来自状态文件缓存，查看时不会发任何网络请求
-- **账号配置不进仓库**：`config.json` 已写进 `.gitignore`，仓库里只留 `config.json.example` 模板
+- **敏感文件权限**：`token.txt` / `.web-pass` / `.web-secret` / `.signin-state.json` / `config.json` / `accounts.json` / `accounts/<id>/` 下全部文件一律 600（`accounts/` 与 `accounts/<id>/` 目录 700）；已存在的旧文件（`token.txt` / `config.json` / `.signin-state.json` / `signin.log` / 各账户文件）每次启动也会被纠正回 600
+- **不泄漏凭证**：`/api/status` 只下发前端真正用到的配置字段，不下发 `uuid` / `device_id` / `user_id`；也不下发任何 Token 内容；仪表盘上的「当前账号」只显示账号编号 realUserID（不是 JWT、不含密钥），它来自状态文件缓存，查看时不会发任何网络请求
+- **账号配置不进仓库**：`config.json` / `token.txt` / `accounts.json` / `accounts/` 都已写进 `.gitignore`，仓库里只留 `config.json.example` 模板
+- **账户 id 防路径穿越**：只允许字母 / 数字 / 下划线 / 连字符（最多 64 位），删目录前还会再确认目录落在 `accounts/` 之下
 
 ### 还要自己做的
 
@@ -556,7 +612,7 @@ Token 被服务端拒绝。逐条排查：
 
 1. 去浏览器重新登录 `agent.minimax.cn`
 2. F12 → Network → 重新抓一次 `?token=` 的 JWT
-3. 粘到 Web 界面「更新 Token」里保存（保存时先校验可用性，不消耗签到机会，详见[换账号](#换账号)）
+3. 粘到 Web 界面「更新 Token」里保存（保存时先校验可用性，不消耗签到机会，详见[多账户管理](#多账户管理)）
 
 > [!IMPORTANT]
 > 反过来说：仪表盘出现红点「签到失败」时，先看失败原因里有没有这句话——有就是 Token 的事，重试多少次都没用；没有才考虑网络或服务端抖动。注意仪表盘只会把**今天**的失败标成红点，昨天的失败跨天后会自动回到「未到执行时间」。
@@ -597,6 +653,8 @@ renewal 正确:  body = ""      → 签名算的是 md5(f"{ts}...")
 `renewal`（续期）端点只验 Token 本身，**不校验 `user_id`**；而 `status` / `claim`（签到）端点**必须**校验 `user_id`，而且它必须和 Token 属于同一个账号 —— 填错或留空一律 401。所以就会出现「续期成功、签到 401」这种看起来自相矛盾的现象。
 
 典型触发场景：浏览器 cookie 里的 `_token` 是另一个账号的，但 `config.json` 里的 `user_id` 还是老账号的。
+
+另一个原因：**`config.json` 的 `uuid` / `device_id` 为空**。`user/info` 与 `renewal` 不校验这两个字段，但 `status` / `claim` 要求它们非空，留空同样 401。现在新增账户、旧数据迁移时会自动生成随机值，每次签到前也会兜底补齐并写回该账户的 `config.json`。
 
 **现在会自动处理**：每次签到前，程序都先调 `GET /v1/api/user/info` 查当前 Token 属于哪个账号，用返回的 `realUserID` 覆盖掉配置里的旧值（不一致时日志里会出现 `检测到账号切换,user_id 已自动更新`）。
 
@@ -641,22 +699,28 @@ renewal 正确:  body = ""      → 签名算的是 md5(f"{ts}...")
 ```text
 .
 ├── signin.py                 # 签到核心（签名 / 四个端点 / 续期 / 账号自动识别 / 状态文件 / 调度时间计算）
-├── keepalive-web.py          # Flask Web + 调度线程（单进程入口）
+├── keepalive-web.py          # Flask Web + 调度线程（单进程入口；多账户 + 每账户独立调度与日志）
+├── keepalive.py              # 独立 CLI（不在 Web 进程里运行，与 Web 多账户互不依赖）
 ├── requirements.txt          # 依赖列表
-├── .gitignore                # 忽略凭据 / 账号配置 / 日志等
-├── config.json.example       # 配置模板（复制成 config.json；账号信息粘 Token 自动写入）
-├── config.json               # 你的配置（host / uuid / device_id / user_id / 签到区间 / 开关）· 已在 .gitignore 里
-├── token.txt                 # 首次启动自动创建（空文件），Web 界面填
-├── .web-pass                 # 首次启动自动生成（密码哈希）
+├── .gitignore                # 忽略凭据 / 账号配置 / 多账户数据 / 日志等
+├── config.json.example       # 配置模板（旧单账户模式用）
+├── accounts.json             # 多账户注册表（首次迁移 / 新增账户时生成）· 已在 .gitignore 里
+├── accounts/                 # 每账户目录 accounts/<id>/{token.txt,config.json,state.json,signin.log} · 已在 .gitignore 里
+├── config.json               # 旧单账户配置（有旧数据时自动复制迁移到 accounts/<id>/，原文件保留）
+├── token.txt                 # 旧单账户 Token（同上，迁移后保留原位）
+├── .web-pass                 # 首次启动自动生成（全局管理密码哈希）
 ├── .web-secret               # 首次启动自动生成（Flask session 密钥）
-├── .signin-state.json        # 签到状态（今天是否已签 / 积分 / 第几天）
-├── signin.log                # 运行日志
+├── .signin-state.json        # 旧单账户签到状态（迁移后保留原位）
+├── signin.log                # 主日志（调度线程级消息；每账户日志在 accounts/<id>/signin.log）
+├── tests/                    # 单元测试（标准库 unittest，不依赖 pytest）
+│   └── test_multi_account.py # 多账户 / 迁移 / 调度隔离 / API 冒烟 / 页面 logo
 ├── LICENSE                   # MIT 许可证全文
 └── README.md                 # 本文档
 ```
 
 > [!NOTE]
-> 部署到服务器后，**所有数据文件都在启动目录里**，删了项目目录就连带清理干净。`config.json` / `token.txt` / `.web-pass` / `.web-secret` / `.signin-state.json` 都已在 `.gitignore` 里，`git add .` 不会把它们带进仓库。
+> 部署到服务器后，**所有数据文件都在数据目录（默认启动目录）里**，删了项目目录就连带清理干净。`config.json` / `token.txt` / `.web-pass` / `.web-secret` / `.signin-state.json` / `accounts.json` / `accounts/` 都已在 `.gitignore` 里，`git add .` 不会把它们带进仓库。
+> 跑测试：`python3 -m unittest discover -s tests -v`（测试数据全部用临时目录 + mock 网络，不碰真实账号数据）。
 
 ## 技术栈
 
